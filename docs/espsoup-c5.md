@@ -322,6 +322,11 @@ Per block: discriminator → 0.2 µs bins → acquisition (histogram quantiles,
 expected edge, line reference = prediction + ¼ of the error, line period
 tracked (±0.5 %), sync-tip and back-porch levels averaged; vertical sync from
 broad-pulse patterns gives ITU line numbers (PAL 1–625, NTSC 1–525).
+Unlocked, acquisition is tried on every 4th block; with the BitScrambler
+discriminator (`VFMSRC 2`) on every block for the first 64 tries after a lost
+lock: the end of a fade is caught ~4 ms earlier (simulated NTSC at 9 dB
+carrier / noise floor: 22 of 28 fields instead of 5). Not for longer: on noise
+alone one acquisition costs ~4 cycles per byte of its block.
 
 ```
 OK VFM <fin> <D> <px> <std> <pol_dev> <sel> <rate_Bps> <words>
@@ -533,6 +538,26 @@ the path carries **40 MS/s with 4 bits of I and 4 bits of Q**:
   16 KB snapshots of I[9:2]/Q[9:2] before each run and picks the lowest window
   without wrapping (99.9 % point; median-based for VFM, because a Wi-Fi burst
   in the snapshot otherwise chose lsb 6 for a weak carrier).
+* Adaptive window during `VFM` (`PWIN 1`, default): the receiver noise floor
+  is ~2 LSB rms (10-bit, no carrier, gain 50), so a window set for a strong
+  carrier (lsb 4: 16 LSB per code) leaves a 15 dB fade one or two codes, and
+  the quantisation noise (4.6 LSB rms) takes picture and sync. The phase of a
+  code cell does not depend on the window, so the GPIO matrix simply routes
+  other ADC bits; no table changes. On every 256th byte of every 4th
+  processed block: a ring byte costs ~20 cycles while the GDMA writes the ring
+  (every 32nd byte of every block cost 0.6 cycles per byte live and the
+  governor dropped 30 % of the lines; every 64th of every 2nd still ~0.17 and
+  8–11 %). Mean squared radius R² (codes) and the codes at a window edge (−8,
+  7): one bit coarser when R > 6.6 or more than 1 edge code of 64; one bit
+  finer when R < 2.5 and none (lsb 1..6); the next decision waits for data
+  captured after the change (≥ 2 blocks). `PSTAT?` adds
+  `win lsb0 changes blocks_per_lsb <lsb 0..6>`. Simulated NTSC (carrier noise
+  floor 2 LSB, 31 dB strong, 0.15 s fades to 16, 12, 9 and 7 dB and a 0.1 s
+  dropout, 1.7 s, `tools/vfm_fade.py`): fixed lsb 4 72 complete fields of
+  100 and 24 relocks, every fade lost; adaptive 96 and 1 relock, only the
+  dropout lost. The residual
+  DC after `PDC` (~2 LSB) stays below a code even at lsb 1; without the DC
+  calibration (12/9 LSB measured) fine windows would not work.
 * Gap-free: an infinite PARLIO transaction (soft delimiter, EOF = ring length)
   into a 57344-byte ring in SRAM bank 1 (free while the CPU owns it, no heap).
   `PRUN 62`: 2.48·10⁹ bytes, 0 overruns, bytes vs. `esp_timer` +0.006 ppm
@@ -548,8 +573,9 @@ the path carries **40 MS/s with 4 bits of I and 4 bits of Q**:
 | `PLSB <0..6>` / `PLSB AUTO` | fixed / automatic 4-bit window |
 | `PLEVEL?` | `PLEVEL lsb peak_lsb` |
 | `PRUN <s> [<ring>]` | endless ring, the CPU reads every word; once per second `PST t_us bytes nodes eofs overruns ppm xor`, then `END PRUN …` |
-| `PSTAT?` | last PARLIO run: `blocks bytes lost overruns late duty maxlag lsb peak sec rate cpb` |
+| `PSTAT?` | last PARLIO run: `blocks bytes lost overruns late duty maxlag lsb peak sec rate cpb` (`lsb`: at the end), after `VFM` also `win lsb0 changes blocks_per_lsb …` |
 | `PDC 0/1` | DC calibration before every PARLIO run (default 1, manual gain only) |
+| `PWIN 0/1` | adaptive 4-bit window during `VFM` runs (default 1) |
 | `VFMSRC 0/1`, `VFMSRC?` | source of `VFM`: 1 = PARLIO (default), 0 = dump engine |
 | `STRSRC 0/1`, `STRSRC?` | source of `STREAM8/16` without an explicit hardware rate: 0 = dump engine (default), 1 = PARLIO |
 | `PMAP`, `PPINS`, `PDRIVE`, `PEDGE`, `PMODEM`, `PCFG?`, `PDIAG`, `PBENCH` | diagnostics: line map, pads, drive strength, sampling edge, dump mode, bus activity, cycles |

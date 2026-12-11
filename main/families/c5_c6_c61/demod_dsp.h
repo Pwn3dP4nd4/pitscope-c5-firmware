@@ -73,7 +73,7 @@ typedef struct {
     int locked, vlocked, pol, std;                  /* z = pol * v, sync tip = low z; std 1 PAL, 2 NTSC */
     int32_t tip16, blank16, T16;                    /* z levels (Q4), line period (Q16 bins) */
     int64_t blk0, pred, last_meas, line_ctr, last_meas_line;
-    unsigned lineno, since_vs, miss_run, vs_bad, vs_off, acq_wait; int prev_seen, prev_broad;
+    unsigned lineno, since_vs, miss_run, vs_bad, vs_off; uint16_t acq_wait, acq_fast; int prev_seen, prev_broad;
     uint8_t fieldcnt; int have_blk; unsigned prev_n;
     int32_t bucket;
     /* PARLIO source (vf_block_p8): 1 = bytes from parlio_cap.h; carried phase point, absolute byte count of the
@@ -877,7 +877,14 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
     s->obytes = 0;
     if (!s->locked) {
         int64_t f = vf_acquire(s, nb);
-        if (f < 0) { s->acq_wait = 3; s->cyc_sync += DM_CYC() - c1; return 0; }
+        /* searching: the next try in 4 blocks (CPU: discriminator and acquisition); with the BitScrambler
+         * discriminator (s->bsd) in the next block for the first 64 tries after a lost lock (a fade's end is caught
+         * ~4 ms earlier; simulated NTSC at 9 dB carrier / noise floor: 22 of 28 fields instead of 5).  Not longer:
+         * on noise alone an acquisition costs ~4 cycles per byte of its block. */
+        if (f < 0) {
+            if (s->bsd && s->acq_fast) { s->acq_fast--; s->acq_wait = 0; } else s->acq_wait = 3;
+            s->cyc_sync += DM_CYC() - c1; return 0;
+        }
         s->pred = s->blk0 + f;
         if (s->src) while (s->pred < s->done16) s->pred += s->T16;   /* windows overlap: never a line twice */
     }
@@ -982,7 +989,7 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
         if (s->vlocked) s->lineno = s->lineno >= nlines ? 1 : s->lineno + 1;
         s->since_vs++;
         vf_prof[5] += DM_CYC() - pcl - (slice_cyc - sl0) - (uint32_t)(s->cyc_color - co0); vf_prof[6] += slice_cyc - sl0;
-        if (s->miss_run > 48) { s->locked = 0; s->vlocked = 0; s->relocks++; break; }
+        if (s->miss_run > 48) { s->locked = 0; s->vlocked = 0; s->relocks++; s->acq_fast = 64; break; }
     }
     uint32_t c2 = DM_CYC();
     s->cyc_slice += slice_cyc; s->cyc_sync += (c2 - c1) - slice_cyc - (uint32_t)(s->cyc_color - col0);

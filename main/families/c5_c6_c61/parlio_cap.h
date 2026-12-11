@@ -273,6 +273,7 @@ typedef struct {
     uint32_t blocks, overruns, late; uint64_t lost; uint32_t maxlag;
     uint64_t work_cyc; int64_t t_start, t_end;
 } pe_t;
+static struct { uint8_t lsb0, hold; uint32_t chg, pos, blk[7]; } pc_ws;   /* adaptive window of the last run (pc_win_step) */
 static pe_t pe_last; static bool pe_have;
 
 static unsigned pc_dccal = 1;     /* PDC: hardware DC correction (dc_cal.h) before every PARLIO run (MANUAL gain only) */
@@ -291,6 +292,7 @@ static esp_err_t pe_start(pe_t *e) {
     pe_quiet_wifi(true);
     if (pc_dccal) dc_calibrate();   /* DC eats the 4-bit window: measured 30-43 ADC8 counts at 5 GHz / gain 60 -> < 0.5 */
     e->lsb = pc_lsb >= 0 ? (unsigned)pc_lsb : pc_level(&e->peak);
+    memset(&pc_ws, 0, sizeof(pc_ws)); pc_ws.lsb0 = (uint8_t)e->lsb;
     if (pc_lsb < 0) { pc_last_lsb = e->lsb; pc_last_peak = e->peak; }
     e->ring = pc_use_bank1() ? PC_BANK1 : heap_caps_aligned_alloc(64, PE_RING, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
     if (!e->ring) return ESP_ERR_NO_MEM;
@@ -328,6 +330,40 @@ static void pe_stop(pe_t *e) {
     if (e->ring && !pc_use_bank1()) free(e->ring);
     e->ring = NULL;
     pe_last = *e; pe_have = true;
+}
+
+/* Adaptive window (PWIN 1, VFM runs): the receiver noise floor is ~2 LSB (10-bit, measured without a carrier), so
+ * a fixed window set for a strong carrier (lsb 4: 16 LSB per code) turns a 15 dB fade into one or two codes, where
+ * the quantisation noise (4.6 LSB rms) takes the picture and the sync (simulated NTSC, tests: the fixed window loses
+ * the lock below ~16 dB carrier/noise floor, the adaptive one holds it down to ~7 dB).  The phase of a code cell
+ * does not depend on the window, so no table changes: only the GPIO matrix routes other ADC bits.  Measured on
+ * every 256th byte of every 4th block the CPU has just processed: a byte of the ring costs ~20 cycles while the GDMA
+ * writes it (every 32nd byte of every block: 0.6 cycles per byte live, 30 % of the lines to the governor; every
+ * 64th of every 2nd: ~0.17, still 8-11 %): mean squared radius R^2 (codes, cell centres) and the codes at a
+ * window edge (-8 or 7, I and Q counted apart).  One bit coarser when R > 6.6 or > 1 of 64 codes at an edge
+ * (wrapping data looks uniform: R ~6.5, 1/8 at an edge); one bit finer when R < 2.5 and none at an edge (2R < 5).
+ * After a change the next decision waits for data captured after it (two blocks past the change position). */
+#ifndef PC_WIN_MIN
+#define PC_WIN_MIN 1u
+#endif
+static unsigned pc_win = 1;                                  /* PWIN */
+/* per nibble (code n, i = n - 16 above 7): (2i + 1)^2 | at a window edge (i -8 or 7) << 20 (flash, no BSS) */
+static const uint32_t pc_wlut[16] = { 1, 9, 25, 49, 81, 121, 169, 225 | 1u << 20, 225 | 1u << 20, 169, 121, 81, 49, 25, 9, 1 };
+static void pc_win_step(pe_t *e, const uint8_t *x) {
+    pc_ws.blk[e->lsb]++;
+    if (!pc_win) return;
+    if (pc_ws.hold) { if ((int32_t)(e->cons - pc_ws.pos) < (int32_t)(2 * PE_BLK)) return; pc_ws.hold = 0; }
+    if (e->blocks & 3) return;                           /* every 4th block, 32 bytes */
+    uint32_t a = 0;
+    for (unsigned j = 0; j < PE_BLK; j += 256) { const unsigned b = x[j]; a += pc_wlut[b & 15] + pc_wlut[b >> 4]; }
+    const uint32_t r2 = a & 0xfffffu, ext = a >> 20;    /* r2 / 128 = mean R^2 */
+    unsigned l = e->lsb;
+    if ((r2 > 44u * 128 || ext > 1) && l < 6) l++;
+    else if (r2 < 800u && !ext && l > PC_WIN_MIN) l--;
+    else return;
+    e->lsb = l; pc_ws.chg++; pc_ws.hold = 1; pc_ws.pos = pc_rx.prod;
+    uint8_t m[8]; pc_map_window(m, l);
+    for (unsigned k = 0; k < 8; k++) if (pc_pins[k] >= 0) esp_rom_gpio_connect_out_signal(pc_pins[k], MODEM_DIAG0_IDX + m[k], false, false);
 }
 
 /* Any line from the host stops a run (STOP). */
@@ -408,12 +444,17 @@ static void pc_run(unsigned seconds, unsigned ring) {
 
 /* ------------------------------------------------------------ commands */
 static void pc_stat(void) {
-    char h[320];
+    char h[448];
     if (!pe_have) { reply("PSTAT none\n"); return; }
     const pe_t *e = &pe_last; double sec = (e->t_end - e->t_start) * 1e-6, tot = (double)e->cons64;
     snprintf(h, sizeof(h), "PSTAT blocks %" PRIu32 " bytes %" PRIu64 " lost %" PRIu64 " overruns %" PRIu32 " late %" PRIu32 " duty %.4f maxlag %" PRIu32
              " lsb %u peak %u sec %.2f rate %.0f cpb %.2f\n", e->blocks, e->cons64, e->lost, e->overruns, e->late, tot > 0 ? 1.0 - (double)e->lost / tot : 0.0, e->maxlag,
              e->lsb, e->peak, sec, sec > 0 ? tot / sec : 0.0, e->blocks ? (double)e->work_cyc / ((double)e->blocks * PE_BLK) : 0.0);
+    if (pc_ws.chg || pc_ws.blk[pc_ws.lsb0]) {   /* VFM: the adaptive window (blocks per lsb 0..6) */
+        size_t o = strlen(h) - 1;
+        snprintf(h + o, sizeof(h) - o, " win %u lsb0 %u changes %" PRIu32 " blocks_per_lsb %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 "\n",
+                 pc_win, pc_ws.lsb0, pc_ws.chg, pc_ws.blk[0], pc_ws.blk[1], pc_ws.blk[2], pc_ws.blk[3], pc_ws.blk[4], pc_ws.blk[5], pc_ws.blk[6]);
+    }
     reply(h);
 }
 static bool pc_command(char *line) {
@@ -442,6 +483,7 @@ static bool pc_command(char *line) {
     }
     if (sscanf(line, "PDRIVE %u %c", &a[0], &x) == 1 && a[0] <= 3) { pc_drive = a[0]; reply("OK\n"); return true; }
     if (sscanf(line, "PDC %u %c", &a[0], &x) == 1 && a[0] <= 1) { pc_dccal = a[0]; reply("OK\n"); return true; }
+    if (sscanf(line, "PWIN %u %c", &a[0], &x) == 1 && a[0] <= 1) { pc_win = a[0]; reply("OK\n"); return true; }
     if (sscanf(line, "PEDGE %u %c", &a[0], &x) == 1 && a[0] <= 1) { pc_edge = a[0]; reply("OK\n"); return true; }
     if (sscanf(line, "PMODEM %u %c", &a[0], &x) == 1 && a[0] <= 7) { pc_modem_flags = a[0]; reply("OK\n"); return true; }
     if (!strcmp(line, "PSTAT?")) { pc_stat(); return true; }
@@ -737,9 +779,9 @@ static int vfm_hdr(char *h, bool z, uint32_t seq, int64_t t_us, unsigned nl, uns
 }
 /* The USB link drains less than the nominal rate (full speed: ~765 kB/s measured with VFM frames): a full output ring
  * loses whole frames (~22 lines in a row).  After each frame the effective rate (bucket refill and VFMZ target) is a
- * function of the ring fill, smoothed by 1/4: the requested rate up to 1/4 full, falling linearly to half of it at
- * 3/4.  (No accumulation: the VFMZ q follows over fields, an integrating rule wound down to half while the ring was
- * still full and over-compressed, q 17 instead of ~8.)  Equilibrium where the rate matches the link, ~1/3 full. */
+ * function of the ring fill, smoothed by 1/4: the base rate up to 1/4 full, falling linearly to half of it at 3/4.
+ * (No accumulation: the VFMZ q follows over fields, an integrating rule wound down to half while the ring was still
+ * full and over-compressed, q 17 instead of ~8.)  Equilibrium where the rate matches the link, ~1/3 full. */
 static void vfm_usb_adapt(vf_t *s) {
     if (!vfm_rate0) return;
     const unsigned u = ring_used(), lo = st_ring_size / 4, hi = st_ring_size / 4 * 3;
@@ -830,6 +872,7 @@ static bool vfm_run_p8(vf_t *s) {
         else
 #endif
         pe_done(&e);
+        pc_win_step(&e, x);
         {   /* CPU governor on the ring backlog after the block (the ring laps at ~5 blocks): the fraction of lines sliced
              * (sfrac/256, drops spread evenly) follows the backlog's EMA (1/8 per block, 1/256-block units): -8 above
              * 2 blocks, +4 below 1.5; a backlog above 4 blocks takes 64 at once.  Lines are dropped rather than input
