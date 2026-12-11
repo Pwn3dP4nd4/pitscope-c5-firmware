@@ -8,7 +8,7 @@
 #pragma once
 #define FWOPT_VERSION "0.7.1-dev"
 #define CAP_MAX_WORDS 32704u   /* BIGCAP: two-half dump, see c5_engine.h */
-#define C5_OPT_CAPS " BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT DCCAL PARLIO VFMCOLOR"
+#define C5_OPT_CAPS " BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT DCCAL PARLIO VFMCOLOR VFMZ"
 #define LIMITS_EXTRA ",\"maxSamples\":32704" \
     ",\"stream\":{\"hw\":[8000000,10000000,20000000,4000000],\"maxRate\":500000,\"bits\":[8,16],\"block\":8192,\"gapped\":true,\"cont\":true}" \
     ",\"cspec\":{\"nfft\":[16,256],\"modes\":[\"mean\",\"max\",\"both\"]}" \

@@ -142,7 +142,7 @@ All new commands are listed in `CAPS` by the token in brackets. Rate index
 Diagnostics (not in `CAPS`): `TIME?`, `HEAP?`, `HEAPMAP?`, `LASTCAP?`,
 `ARMPROF?`, `IDLETEST <div>`, `DSPBENCH`, `STREAMSTAT?`,
 `CSBENCH <nfft> <navg> <mode>`, `CSDATA <rate> <nfft> <navg> <mode>`,
-`DMBENCH`, `VFMDATA`, `GFDATA`, `DMLOAD`, `DMVFM`, `DMGF`, `DMPOL`, `PBENCH`,
+`DMBENCH`, `VFMDATA`, `GFDATA`, `DMLOAD`, `DMVFM`, `DMP8`, `DMGF`, `DMPOL`, `PBENCH`,
 `PDIAG`, `PMAP`, `PPINS`, `PDRIVE`, `PEDGE`, `PMODEM`, `PCFG?`. A build with
 `-DC5_GAP_PROBE=ON` adds `GDMATEST`, `RATETEST` and `B2B` (never packaged).
 
@@ -336,6 +336,104 @@ Line record (little endian): `u16 line` (0 = no vertical sync yet), `u8 flags`
 `st` bit 0 locked, 1 vertical sync locked, 2 NTSC, 3 sync tip at the highest
 frequency. Practical notes: tune the LO about 2 MHz below the video carrier
 (a carrier exactly at DC is suppressed), use a fixed gain (`GAIN MANUAL`).
+
+**Compressed line records** [VFMZ] (`VFMZ 1`, `VFMZ 0` = default, `VFMZ?`
+mode and last run: lines, bytes per record, mean q, retries; PARLIO source):
+
+```
+VFZ <seq> <t_us> <nlines> <px> <gap_in> <sum> <tip_khz> <blank_khz> <st> <bytes>   + bytes
+```
+
+`sum` (instead of the CRC-32 of the other frames: ~1 cycle per byte on the C5
+instead of 5.5): the payload as little-endian 32-bit words, the last one
+zero-padded; a = their sum, b = the sum of the running a (both mod 2³²); `sum` =
+a XOR (b rotated by 16 bits). `tools/vfz.py` `frame_sum`.
+
+Record: `u16 line`, `u8 flags`, `u8 field_count`, `u16 t16` (low 16 bits), `u8
+len`, then `len` bytes: `u8 q` (1–255), `u8 k` (0–9), then a bit stream, least
+significant bit of each byte first: the first pixel in 8 bits (so payload byte 2
+is the first pixel), then px − 1 codes, zero-padded to a byte. Pixel i is
+predicted from the previous prediction: r = round((x − pred)/q) (halves up),
+pred′ = pred + r·q (not clamped; it stays within q/2 of the input), decoded
+pixel = clamp(pred′, 0, 255); u = 2r (r ≥ 0) or −2r − 1, Rice code with the
+line's k: u >> k ones, a zero, then the k low bits of u (lowest first); u >> k
+≥ 20 is sent as twenty ones and u in 10 bits (lowest first). q = 1 is lossless
+(also with `kBps` 0). With a budget, one q serves all lines (better quality per
+byte than a q per line); a slow controller moves it so the records fill the
+USB budget per line period plus the fill of the budget bucket, with ¾ step
+hysteresis (lost input and shed lines do not lower q). k comes from the line's
+mean |pixel step| (summed by the slicer) and q. `len` ≤ px + 1 (q is doubled
+for the rare line that does not fit). Decoder: `tools/vfz.py` (C through
+ctypes, pure Python fallback); `tools/vfm_color_view.py live … --z`. Host test:
+`demod_host vfzp|vfzb` (every record decoded and compared with the encoder).
+
+The encoder is table driven: one table per (q, k) (767 words, four slots, filled
+on first use) gives the step r·q and the finished code for each prediction
+error, the prediction is kept as a pointer into the table, and whole 32-bit
+words are stored. On the ESP32-C5 it takes about 20 cycles per pixel (18 per
+pixel plus about 250 per line); the slicer about 33 with the mean |step|. With
+1–3 bins per pixel (px 88–256 on NTSC) the slicer walks the line's bins once,
+carrying the running sum (each pixel adds 1–2 or 2–3 bins; U = 256·sum + frac ·
+bin), two pixels at a time (the C5 core has 2-cycle multiply and load latency);
+other widths use a prefix-sum copy in flash. Both give the same bytes as the
+reference slicer, which is kept for callers without scratch. `VFZBENCH
+[reps]` (probe build) times encoder and slicer on 48 stored live NTSC lines and
+checks every record against the decoder. On those lines at px 128:
+
+| q | record bytes | PSNR |
+|---|---|---|
+| 1 | 97.6 | lossless |
+| 4 | 68.7 | 46.3 dB |
+| 6 | 59.6 | 43.3 dB |
+| 8 | 53.4 | 40.8 dB |
+| 12 | 46.1 | 37.3 dB |
+
+850 kB/s for all ~14.5 k active NTSC lines per second is about 58 bytes per
+record (q ≈ 6–7), against 37 % of the lines uncompressed.
+
+USB full speed drains less than the nominal 850 kB/s: ~765 kB/s measured with
+VFM frames, and a full 16 kB output ring loses whole frames (~22 lines in a
+row, `overruns` in `END VFM`). After each frame the effective rate (bucket
+refill and the VFMZ target) is a function of the ring fill, smoothed by 1/4:
+the requested rate up to 1/4 full, falling linearly to half of it at 3/4
+(an integrating rule wound down to half while the slow q caught up: q 17
+instead of ~8); `DSTAT` ends with `rate_kBps <requested> <lowest> <last>`. Live NTSC at px 128 with the CPU at
+~97 % of the lines (walk slicer, faster sync and frame check) reached this
+limit: 112.7 k of 116.4 k lines sliced in 8 s, 904 frames lost at the USB
+before the adaptation.
+
+CPU governor (PARLIO source, every VFM run): a fraction of the lines is sliced,
+the rest is dropped evenly spread (`drop_cpu` in `DSTAT`). After each block the
+fraction falls by 8/256 when the mean ring backlog (EMA over ~8 blocks) is above
+2 blocks and rises by 4/256 below 1.5; a backlog above 4 blocks takes 64/256 at
+once. An overloaded CPU loses whole lines (the viewer keeps the previous
+field's) instead of input samples, which cost the sync. `VBSTAT?` (probe build)
+adds `VFMLAG half_blocks …`: the backlog after each block of the last run in
+half-block bins, and the lowest fraction, and `VFMCYC block|frame|outside …`:
+per block, in quarter-block CPU budgets, the time of `vf_block_p8`, of the frame
+output and outside the loop body when the next block was already complete. (The
+probe build's live check and shadow comparison, ~0.8 block of CPU for a whole
+block, are spread over eight consecutive blocks, 1/8 of each, and a slice runs
+only when less than half a block is waiting.)
+
+Each frame (4 blocks) costs its check and header: the ROM CRC took ~9.5 cycles
+per byte and `snprintf` ~10900 cycles, ~0.65 of a block per frame of 2.2 kB.
+VFL/VFC keep the CRC-32, now by slicing-by-4 (`crc_fast.h`, 4 kB of tables in
+the heap, 5.5 cycles per byte), VFZ sends the word sum above; the header is
+written by hand (~950 cycles, the same text; `VFZBENCH` checks both against the
+originals).
+
+Profile on the device without a transmitter: `tools/dmp8.py <port> <capture>`
+loads a PARLIO capture (`DMLOAD`) and runs it through the live VFMSRC 2 path
+(`DMP8 <rst> <bytes> <k> <z> [VFM args]`: `vf_block_p8` on 8192-byte blocks, the
+BitScrambler steps from the CPU model), compares the output with
+`demod_host vfzb` (bit-identical) and prints cycles per input byte and per line:
+H-sync edge search, vertical-sync test, tip/blank tracking, slicer, encoder. On
+real NTSC (px 128) per line: slicer ~4200 cycles (33 per pixel; 37 with the
+prefix sums), encoder ~3950 (31, live data has more long codes than the stored
+lines), line logic ~1200: the vertical-sync test stops at its 12th miss, walked
+from the far end (~310 instead of ~800 cycles, the same result), the edge
+search takes the polarity as a constant, the tip/blank means divide by constants.
 
 ### GFSK – packet catcher
 

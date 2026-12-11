@@ -28,6 +28,11 @@
 #define DM_CYC() 0u
 #endif
 #define DM_INLINE static inline __attribute__((always_inline))
+/* line-logic profile (cycles, all runs; DMP8 reports and clears it): [0] H-sync edge search, [1] vertical-sync tests,
+ * [2] tip/blank tracking, [3] whole vf_lines minus slicing/colour, [4] lines, [5] the loop body of the
+ * lines minus slicing/colour, [6] slicing (+ encoder), [7] of it the slicer (VFMZ), [8] encoder slow
+ * paths (table misses, long codes), [9] encoder calls (table lookup + vfz_enc) */
+static uint32_t vf_prof[10];
 #ifndef VFP_ATTR
 #define VFP_ATTR          /* device: IRAM for the PARLIO discriminator (40 MS/s hot loop) */
 #endif
@@ -62,6 +67,7 @@ typedef struct {
     unsigned B, nd, shl;
     /* caller-provided buffers */
     const uint8_t *tab; int16_t *bins; vf_run_t *runs; unsigned maxruns;
+    uint32_t *spfx; unsigned spfxn;   /* slicer scratch (caller, VF_SPFX words; NULL = the reference slicer) */
     /* state */
     unsigned qs;
     int locked, vlocked, pol, std;                  /* z = pol * v, sync tip = low z; std 1 PAL, 2 NTSC */
@@ -82,8 +88,15 @@ typedef struct {
      * window byte 0 (phase reference of the subcarrier oscillator) */
     struct vc_s *vc;
     const uint8_t *cx_cur, *cx_tail, *px_prev; unsigned cx_keepb, cx_n, px_prev_n; int64_t cx_abs0;
+    /* VFMZ line compression (z = 1; vf_block_p8 only): records of VFZ_REC + len bytes (see vfz_enc); zbuf = px bytes of
+     * scratch (caller), zrec = NULL or (host tests) max_lines * 2 * px bytes: input and decoded pixels of each line; zscr = encoder scratch (>= 4 * px + 8 bytes); zg = q (Q8), zR16 = USB budget per line period (1/16 bytes), zest = size of the last record.  obytes = bytes
+     * written to out by the last vf_block_p8 (both formats). */
+    unsigned z; uint8_t *zbuf, *zrec, *zscr; int32_t zg, zR16, zest; unsigned obytes;
+    int32_t *ztab; uint16_t ztag[4]; unsigned zq;   /* encoder tables (VFZ_TAB int32, caller), their (q, k) tags (caller: 0xffff), q in use (0 = none yet) */
+    uint32_t z_lines, z_retry, z_tclr; uint64_t z_bytes, z_qsum;   /* z_tclr: encoder tables cleared (q or k changed) */
     /* statistics */
     uint32_t blocks, lines, l_sync, l_fly, l_out, l_drop_rate, l_drop_cut, l_vbi, vsyncs, relocks, acq;
+    uint32_t l_drop_cpu; uint16_t sfrac, sacc;   /* sfrac/256 of the lines are sliced (caller's CPU governor; the rest: drop_cpu), spread evenly */
     uint64_t cyc_disc, cyc_sync, cyc_slice, cyc_color, samples;
 } vf_t;
 
@@ -100,6 +113,7 @@ static int vf_init(vf_t *s) {
     s->nd = s->B / s->D;
     s->shl = s->B == 4 ? 0 : 1;
     if (s->px < 16 || s->px > 256) return 0;
+    s->sfrac = 256; s->sacc = 0;
     s->locked = s->vlocked = 0; s->have_blk = 0; s->bucket = 4096; s->fieldcnt = 0; s->lineno = 0;
     return 1;
 }
@@ -179,17 +193,17 @@ static unsigned DM_ATTR vf_find_runs(const int16_t *v, unsigned nb, int pol, int
 /* Locked mode: first run (same rules as vf_find_runs, z scaled by 4) whose start edge
  * lies in bins [b0, b1] and whose length is >= minlen (or open at the block end);
  * the length is measured by walking on.  Cost ~ window + run length instead of nb. */
-static int vf_run_in(const int16_t *v, unsigned nb, int pol, int32_t t4, int32_t b0, int32_t b1, int32_t minlen, int32_t *e8, int32_t *len) {
-    if (b0 < 2) b0 = 2;
-    if (b1 > (int32_t)nb - 2) b1 = (int32_t)nb - 2;
-    int32_t zp = b0 <= b1 ? pol * (v[b0 - 2] + 2 * v[b0 - 1] + v[b0]) : 0;
+/* (the polarity P is a constant in each copy; the 1-2-1 sums slide in registers) */
+DM_INLINE int vf_run_in_t(const int16_t *v, int32_t nb, const int P, int32_t t4, int32_t b0, int32_t b1, int32_t minlen, int32_t *e8, int32_t *len) {
+    int32_t zp = b0 <= b1 ? P * (v[b0 - 2] + 2 * v[b0 - 1] + v[b0]) : 0;
     for (int32_t b = b0; b <= b1; b++) {
-        int32_t z = pol * (v[b - 1] + 2 * v[b] + v[b + 1]);
+        int32_t z = P * (v[b - 1] + 2 * v[b] + v[b + 1]);
         if (z < t4 && zp >= t4) {
             int32_t den = zp - z, e = (b << 8) - 128 + (den > 0 ? ((zp - t4) << 8) / den : 0);
-            int32_t last = b, gapc = 0, q = b + 1;
-            for (; q + 1 < (int32_t)nb; q++) {
-                int32_t zq = pol * (v[q - 1] + 2 * v[q] + v[q + 1]);
+            int32_t last = b, gapc = 0, q = b + 1, va = v[b], vm = v[b + 1];
+            for (; q + 1 < nb; q++) {
+                const int32_t vc = v[q + 1], zq = P * (va + 2 * vm + vc);
+                va = vm; vm = vc;
                 if (zq < t4) { last = q; gapc = 0; } else if (++gapc > 2) break;
             }
             int32_t L = last - b + 1;
@@ -201,14 +215,22 @@ static int vf_run_in(const int16_t *v, unsigned nb, int pol, int32_t t4, int32_t
     }
     return 0;
 }
+static int vf_run_in(const int16_t *v, unsigned nb, int pol, int32_t t4, int32_t b0, int32_t b1, int32_t minlen, int32_t *e8, int32_t *len) {
+    if (b0 < 2) b0 = 2;
+    if (b1 > (int32_t)nb - 2) b1 = (int32_t)nb - 2;
+    return pol > 0 ? vf_run_in_t(v, (int32_t)nb, 1, t4, b0, b1, minlen, e8, len) : vf_run_in_t(v, (int32_t)nb, -1, t4, b0, b1, minlen, e8, len);
+}
 
 /* Broad (vertical sync) pulse starting at bin b: >= 70 % of the bins 2..25 us later at sync
  * level (sampled every 3rd bin; a normal or equalising pulse covers < 25 %).  -1: not in block. */
 static int vf_broad(const int16_t *v, unsigned nb, int pol, int32_t thr, int32_t b) {
     if (b + 10 < 0 || b + 125 >= (int32_t)nb) return -1;
-    unsigned n = 0, k = 0;
-    for (int32_t q = b + 10; q < b + 125; q += 3, k++) n += pol * v[q] < thr;
-    return n * 10 >= k * 7;
+    /* 39 samples (b + 10 + 3 k), a pulse needs >= 70 %: at most 11 misses.  Walked from the far end, where a normal
+     * line has picture, it stops at the 12th miss (same result, ~12 samples instead of 39 on most lines). */
+    const int16_t *p = v + b + 10; unsigned miss = 0;
+    if (pol > 0) { for (int k = 38; k >= 0; k--) if (p[3 * k] >= thr && ++miss > 11) return 0; }
+    else { const int32_t nt = -thr; for (int k = 38; k >= 0; k--) if (p[3 * k] <= nt && ++miss > 11) return 0; }
+    return 1;
 }
 
 /* Acquisition on one block: for each polarity a threshold half-way between
@@ -284,7 +306,9 @@ static int vf_field2(int std, unsigned ln) { return std == 1 ? ln >= 313 : ln >=
  * exact box average of the instantaneous frequency (prefix sums of the bins,
  * linear inside a bin), mapped to bytes: 0 = sync tip, 64 = blanking,
  * 213 = white (64 + 64 * 0.7/0.3). */
-static void VFP_ATTR vf_slice(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o) {   /* IRAM on the device (hot with colour on) */
+/* wm: also return the sum of |o[p] - o[p - 1]| (VFMZ: picks the Rice parameter; ~3 cycles per pixel here instead of a
+ * separate pass) */
+static unsigned __attribute__((noinline)) vf_slice_ref(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o, int wm) {   /* (flash: only without scratch) */
     (void)nb; const int16_t *v = s->bins; const unsigned px = s->px;    /* v[nb] = 0 (padding, set by vf_block) */
     const int32_t a0 = (int32_t)a0l, step = (int32_t)L / (int32_t)px;   /* Q16 bins, < 2^29: 32 bit is exact */
     int32_t den = s->blank16 - s->tip16; if (den < 16) den = 16;
@@ -298,7 +322,7 @@ static void VFP_ATTR vf_slice(const vf_t *s, unsigned nb, int64_t a0l, int64_t L
     const int32_t lo = -(int32_t)(a / 16), hi = (int32_t)(191 * (a / 1024) + (191 * (a % 1024)) / 1024);
     const int32_t sm = s->pol > 0 ? 0 : -1;                             /* (d ^ sm) - sm = pol * d */
     unsigned jb = (unsigned)(a0 >> 16); int32_t acc = 0;
-    int32_t Up = ((a0 >> 8) & 255) * v[jb], x = a0;
+    int32_t Up = ((a0 >> 8) & 255) * v[jb], x = a0, pb = 0; unsigned mad = 0;
     for (unsigned p = 0; p < px; p++) {
         x += step;
         unsigned fl = (unsigned)(x >> 16);
@@ -306,10 +330,294 @@ static void VFP_ATTR vf_slice(const vf_t *s, unsigned nb, int64_t a0l, int64_t L
         int32_t U = acc * 256 + ((x >> 8) & 255) * v[fl];
         int32_t r = (((U - Up) ^ sm) - sm) - bq; Up = U;
         r = r < lo ? lo : r; r = r > hi ? hi : r;
-        o[p] = (uint8_t)(64 + ((K * r + (1 << 21)) >> 22));
+        const int32_t b = 64 + ((K * r + (1 << 21)) >> 22);
+        o[p] = (uint8_t)b;
+        if (wm) { const int32_t d = b - pb, sg = d >> 31; mad += (unsigned)((d ^ sg) - sg); pb = b; }
     }
+    return wm ? mad - o[0] : 0;   /* (the first step was from 0) */
 }
-static int32_t vf_mean_z(const vf_t *s, int32_t b0, int32_t b1) {      /* Q4 mean of z over bins [b0, b1) */
+#define VF_SPFX 512u
+static inline int32_t vf_max(int32_t a, int32_t b) { return a > b ? a : b; }   /* (rv32imac: a branch, rarely taken here) */
+static inline int32_t vf_min(int32_t a, int32_t b) { return a < b ? a : b; }
+/* Slicer core for S0 = floor(step) = 1 or 2 bins per pixel: the running sum c = P[f] of vf_slice_i's prefix table is
+ * carried along (each pixel adds S0 or S0 + 1 bins), U = 256 c + frac * v[f] (P[f + 1] - P[f] = v[f]), the bin of
+ * a pixel's end is the next pixel's first added bin (kept in a register).  Same uint32 arithmetic, same bytes. */
+DM_INLINE unsigned vf_slice_w(const int16_t *v, int32_t x, int32_t step, unsigned px, int32_t dl, int32_t dh, uint32_t Kp, uint32_t C0,
+                              uint8_t *o, const int wm, const int S0) {
+    unsigned f = 0, mad = 0, p = 0; int32_t pb = 0; uint32_t c = 0;
+    uint32_t vf = (uint32_t)(int32_t)v[0];                   /* v[f] */
+    uint32_t Up = (uint32_t)((x >> 8) & 255) * vf;
+#define VF_W(fo, vfo, fn_, vfn, a_) do { c += vfo; if (S0 == 2) c += a_;                                                       \
+        if (__builtin_expect(fn_ - fo > (unsigned)S0, 0)) c += (uint32_t)(int32_t)v[fo + S0]; } while (0)
+#define VF_O(xx, vfn, pp) do { const uint32_t U_ = (c << 8) + ((uint32_t)(xx >> 8) & 255u) * vfn;                             \
+        int32_t d_ = (int32_t)(U_ - Up); Up = U_;                                                                              \
+        if (__builtin_expect(d_ < dl, 0)) d_ = dl;                                                                             \
+        if (__builtin_expect(d_ > dh, 0)) d_ = dh;                                                                             \
+        const int32_t b_ = (int32_t)((Kp * (uint32_t)d_ + C0) >> 22);                                                          \
+        o[pp] = (uint8_t)b_;                                                                                                   \
+        if (wm) { const int32_t e_ = b_ - pb, s_ = e_ >> 31; mad += (unsigned)((e_ ^ s_) - s_); pb = b_; } } while (0)
+    for (; p + 1 < px; p += 2) {   /* two pixels: all loads first (2-cycle load latency) */
+        const int32_t x1 = x + step, x2 = x1 + step; x = x2;
+        const unsigned f1 = (unsigned)x1 >> 16, f2 = (unsigned)x2 >> 16;
+        const uint32_t a0 = S0 == 2 ? (uint32_t)(int32_t)v[f + 1] : 0, vf1 = (uint32_t)(int32_t)v[f1];
+        const uint32_t a1 = S0 == 2 ? (uint32_t)(int32_t)v[f1 + 1] : 0, vf2 = (uint32_t)(int32_t)v[f2];
+        VF_W(f, vf, f1, vf1, a0);
+        VF_O(x1, vf1, p);
+        VF_W(f1, vf1, f2, vf2, a1);
+        VF_O(x2, vf2, p + 1);
+        f = f2; vf = vf2;
+    }
+    if (p < px) {
+        x += step;
+        const unsigned f1 = (unsigned)x >> 16;
+        const uint32_t a0 = S0 == 2 ? (uint32_t)(int32_t)v[f + 1] : 0, vf1 = (uint32_t)(int32_t)v[f1];
+        VF_W(f, vf, f1, vf1, a0);
+        VF_O(x, vf1, p);
+    }
+#undef VF_W
+#undef VF_O
+    return wm ? mad - o[0] : 0;
+}
+/* Fast slicer, the same bytes as vf_slice_ref: the line's bins as prefix sums P (the polarity goes into the gain
+ * and the clamp limits), U(x) = 256 P[f] + frac * (P[f + 1] - P[f]) without an inner loop; the blanking offset bq
+ * moves into the clamp limits and into the rounding constant (r = clamp(d - bq) = clamp(d, lo + bq, hi + bq) - bq;
+ * 64 + ((K r + 2^21) >> 22) = (K clamp(d, ..) + 2^28 + 2^21 - K bq) >> 22, exact modulo 2^32 because the true value
+ * is 0..2^30).  U, P wrap like the int32 sums of vf_slice_ref; differences are the true small values. */
+static unsigned vf_slice_f(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o, int wm);
+/* walk_only (the IRAM copy): steps outside 1..3 bins go to the general copy in flash */
+static inline __attribute__((always_inline)) unsigned vf_slice_i(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o, const int wm, const int walk_only) {
+    const unsigned px = s->px;
+    const int32_t a0 = (int32_t)a0l, step = (int32_t)L / (int32_t)px;
+    const unsigned jb = (unsigned)(a0 >> 16), n = (unsigned)(((a0 & 0xffff) + (int32_t)px * step) >> 16) + 2;   /* P[0..n-1] */
+    if (!s->spfx || n + 3 > s->spfxn) return vf_slice_ref(s, nb, a0l, L, o, wm);
+    if (walk_only && (step < 65536 || step >= 3 * 65536)) return vf_slice_f(s, nb, a0l, L, o, wm);
+    int32_t den = s->blank16 - s->tip16; if (den < 16) den = 16;
+    int32_t wq8 = step >> 8; if (wq8 < 1) wq8 = 1;
+    const uint32_t a = (uint32_t)wq8 * (uint32_t)den;
+    const int32_t bq = s->blank16 * wq8 / 16;
+    const int32_t K = (int32_t)(0xffffffffu / a + ((0u - a) % a == 0));
+    const int32_t lo = -(int32_t)(a / 16), hi = (int32_t)(191 * (a / 1024) + (191 * (a % 1024)) / 1024);
+    /* pol < 0: r = -D - bq, clamp(-D, lo + bq, hi + bq) = -clamp(D, -(hi + bq), -(lo + bq)), K r = (-K) clamp(D, ..) - K bq */
+    const int neg = s->pol <= 0;
+    const int32_t dl = neg ? -(hi + bq) : lo + bq, dh = neg ? -(lo + bq) : hi + bq;
+    const uint32_t Kp = neg ? 0u - (uint32_t)K : (uint32_t)K, C0 = (64u << 22) + (1u << 21) - (uint32_t)K * (uint32_t)bq;
+    const int16_t *v = s->bins + jb;   /* reads v[jb .. jb + n - 2], as vf_slice_ref */
+    if (walk_only || (step >= 65536 && step < 3 * 65536))   /* 1-3 bins per pixel (px 88..256 on NTSC): walk the bins, no prefix table */
+        return step < 2 * 65536 ? vf_slice_w(v, a0 & 0xffff, step, px, dl, dh, Kp, C0, o, wm, 1) : vf_slice_w(v, a0 & 0xffff, step, px, dl, dh, Kp, C0, o, wm, 2);
+    uint32_t *P = s->spfx, c = 0;
+    P[0] = 0;
+    {   /* 4 bins per step (loads first: 2-cycle load latency); the last step may read up to 3 bins past jb + n - 2
+         * (v[nb] is padding, bins buffers have >= 4 spare entries) and write up to P[n + 2] (VF_SPFX >= n + 3) */
+        unsigned j = 0;
+        for (; j + 1 < n; j += 4) {
+            const uint32_t v0 = (uint32_t)(int32_t)v[j], v1 = (uint32_t)(int32_t)v[j + 1], v2 = (uint32_t)(int32_t)v[j + 2], v3 = (uint32_t)(int32_t)v[j + 3];
+            c += v0; P[j + 1] = c; c += v1; P[j + 2] = c; c += v2; P[j + 3] = c; c += v3; P[j + 4] = c;
+        }
+    }
+    int32_t x = a0 & 0xffff;
+    uint32_t Up = (uint32_t)((x >> 8) & 255) * P[1];
+    int32_t pb = 0; unsigned mad = 0;
+#define VF_CL(d) do { if (__builtin_expect(d < dl, 0)) d = dl; if (__builtin_expect(d > dh, 0)) d = dh; } while (0)
+#define VF_AD(b) do { if (wm) { const int32_t e_ = b - pb, s_ = e_ >> 31; mad += (unsigned)((e_ ^ s_) - s_); pb = b; } } while (0)
+    unsigned p = 0;
+    for (; p + 1 < px; p += 2) {   /* two pixels interleaved: their U are independent (2-cycle mul and load latency) */
+        const int32_t x1 = x + step, x2 = x1 + step; x = x2;
+        const uint32_t *q1 = P + (x1 >> 16), *q2 = P + (x2 >> 16);
+        const uint32_t a1 = q1[0], a2 = q2[0], c1 = q1[1], c2 = q2[1];
+        const uint32_t f1 = (uint32_t)(x1 >> 8) & 255u, f2 = (uint32_t)(x2 >> 8) & 255u;
+        const uint32_t m1 = f1 * (c1 - a1), m2 = f2 * (c2 - a2);
+        const uint32_t U1 = (a1 << 8) + m1, U2 = (a2 << 8) + m2;
+        int32_t d1 = (int32_t)(U1 - Up), d2 = (int32_t)(U2 - U1); Up = U2;
+        VF_CL(d1); VF_CL(d2);
+        const uint32_t t1 = Kp * (uint32_t)d1 + C0, t2 = Kp * (uint32_t)d2 + C0;
+        const int32_t b1 = (int32_t)(t1 >> 22), b2 = (int32_t)(t2 >> 22);
+        o[p] = (uint8_t)b1; o[p + 1] = (uint8_t)b2;
+        VF_AD(b1); VF_AD(b2);
+    }
+    if (p < px) {
+        x += step;
+        const uint32_t *q = P + (x >> 16), fr = (uint32_t)(x >> 8) & 255u, p0 = q[0];
+        const uint32_t U = (p0 << 8) + fr * (q[1] - p0);
+        int32_t d = (int32_t)(U - Up); VF_CL(d);
+        const int32_t b = (int32_t)((Kp * (uint32_t)d + C0) >> 22);
+        o[p] = (uint8_t)b; VF_AD(b);
+    }
+#undef VF_CL
+#undef VF_AD
+    return wm ? mad - o[0] : 0;   /* (the first step was from 0) */
+}
+static unsigned __attribute__((noinline)) vf_slice_f(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o, int wm) {   /* general copy (flash) */
+    return wm ? vf_slice_i(s, nb, a0l, L, o, 1, 0) : vf_slice_i(s, nb, a0l, L, o, 0, 0);
+}
+/* IRAM on the device: only the 1-3 bins per pixel walk, with the mean |step| (VFL ignores it: one copy, IRAM is short) */
+static unsigned VFP_ATTR vf_slice_m(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o) { return vf_slice_i(s, nb, a0l, L, o, 1, 1); }
+static void vf_slice(const vf_t *s, unsigned nb, int64_t a0l, int64_t L, uint8_t *o) { (void)vf_slice_m(s, nb, a0l, L, o); }
+/* ============================================== VFMZ: compressed line records (CAPS VFMZ, PARLIO source)
+ * Record: u16 line, u8 flags, u8 field count, u16 t16 (low 16 bits of the VFL t16), u8 len, then len bytes:
+ * u8 q (1..255), u8 k (0..9), then a bit stream, LSB first within each byte: the first pixel in 8 bits (so byte 2 of
+ * the payload is the first pixel), then px - 1 codes, zero-padded to a byte.  Pixel i is predicted by the previous
+ * prediction state: r = round((x - pred) / q) (half up), pred' = pred + r * q (not clamped; it stays within q/2 of
+ * the input), decoded pixel = clamp(pred', 0, 255); u = 2r (r >= 0) or -2r - 1; Rice code with the line's k: u >> k
+ * ones, a zero, the k low bits of u (lowest first); u >> k >= 20: twenty ones and u in 10 bits (lowest first).
+ * q = 1 is lossless.  One q for all lines, adapted by a controller so that the records fill the USB budget (better
+ * quality per byte than a q per line); k from the line's mean |pixel step| and q.  len <= px + 1 (q is raised for
+ * the rare line that does not fit), so a record never exceeds VF_REC + px. */
+#define VFZ_REC 7u
+#define VFZ_ESC 20u
+#define VFZ_HDR 2u
+/* k: largest k (<= 9) with 2^(k+1) <= 1.4 * mean u + 0.5, mean u ~ 2 * mad / (q * (px - 1)) */
+static inline unsigned vfz_k(unsigned mad, unsigned q, unsigned n) {
+    const uint32_t qn = q * n, rhs = 14u * mad + 5u * qn; unsigned k = 0;
+    while (k < 9 && 10u * (qn << (k + 1)) <= rhs) k++;
+    return k;
+}
+/* Encoder table for one (q, k), VFZ_TN int32, filled lazily (0 = not yet; the encoder's slow path fills it):
+ *  t[d + VFZ_D] for |d| <= VFZ_D: bits 31..20 = 4 * r * q * sign(d) (signed), 19..5 = the Rice code of u (as sent,
+ *  first bit lowest), 4..0 = its length (1..15; longer codes and escapes are never stored and always take the slow
+ *  path).  r = round(|d| / q) (half up), u = 2r or 2r - 1 for d < 0 (0 for r = 0).  The prediction is not clamped,
+ *  so it stays within q/2 of the input: |d| <= 255 + 127 = VFZ_D, |r * q| <= 510.  vf_t keeps VFZ_SLOTS tables,
+ *  slot k % VFZ_SLOTS. */
+#define VFZ_D 383
+#define VFZ_TN (2u * VFZ_D + 1u)
+#define VFZ_SLOTS 4u
+#define VFZ_TAB (VFZ_SLOTS * VFZ_TN)
+typedef struct { uint32_t code; int32_t rql; } vfz_cl_t;   /* code, r * q * sign(d) << 8 | length (in registers) */
+static vfz_cl_t VFP_ATTR vfz_slow(int32_t *tc, int d, unsigned q, unsigned k) {   /* table miss or long code */
+    vf_prof[8]++;
+    const unsigned a = (unsigned)(d < 0 ? -d : d), r = (2u * a + q) / (2u * q);
+    const int rq = d < 0 ? -(int)(r * q) : (int)(r * q);
+    const uint32_t u = r ? (d < 0 ? 2 * r - 1 : 2 * r) : 0, qu = u >> k;
+    vfz_cl_t c;
+    if (qu < VFZ_ESC) { c.code = ((1u << qu) - 1u) | (u & ((1u << k) - 1u)) << (qu + 1); c.rql = (int32_t)(qu + 1 + k); }
+    else { c.code = ((1u << VFZ_ESC) - 1u) | u << VFZ_ESC; c.rql = VFZ_ESC + 10; }
+    if (c.rql <= 15) tc[d] = (int32_t)((uint32_t)(4 * rq) << 20 | c.code << 5 | (uint32_t)c.rql);
+    c.rql |= (int32_t)((uint32_t)rq << 8);
+    return c;
+}
+/* Encoder: the bit stream (after q and k) into wb (32-bit aligned, >= 4 * px + 8 bytes), returns its length in bytes;
+ * t = the table of (q, k); x[px] is read (not used): x needs px + 1 bytes.  The prediction is kept as a pointer into
+ * the table (pp = entry of d = 0 minus 4 * pred), so a pixel's entry is pp + 4 * x and the update is pp -= 4 * r * q.
+ * Software-pipelined: pixel i's table load is followed by pixel i - 1's bit insert (the first pixel goes in as an
+ * 8-bit code).  Whole 32-bit words are stored (little endian = the stream's byte order).  Per pixel ~16
+ * instructions.  rec (tests): decoded pixels. */
+static inline __attribute__((always_inline)) unsigned vfz_enc_i(const uint8_t *x, unsigned px, unsigned q, unsigned k, int32_t *t, uint32_t *wb, uint8_t *rec) {
+    uint32_t *w = wb, acc = 0, used = 0, pc = x[0], pl = 8;   /* pending code and its length */
+    int32_t *tc = t + VFZ_D;
+    const char *pp = (const char *)tc - 4 * (int)x[0];
+    uint32_t x4 = 4u * x[1];
+    if (rec) rec[0] = x[0];
+#define VFZ_PUT(code, len) do { const uint32_t l_ = (len), c_ = (code);                                            \
+        acc |= c_ << used; used += l_;                                                                              \
+        if (__builtin_expect(used >= 32, 0)) { *w++ = acc; used -= 32; acc = c_ >> (l_ - used); } } while (0)
+#pragma GCC unroll 2
+    for (unsigned i = 1; i < px; i++) {
+        const int32_t e = *(const int32_t *)(pp + x4);
+        x4 = 4u * x[i + 1];
+        VFZ_PUT(pc, pl);
+        pl = (uint32_t)e & 31u;
+        if (__builtin_expect(pl != 0, 1)) { pc = ((uint32_t)e << 12) >> 17; pp -= e >> 20; }
+        else {
+            const int p = (int)(((const char *)tc - pp) >> 2);
+            const vfz_cl_t c = vfz_slow(tc, (int)x[i] - p, q, k);
+            pc = c.code; pl = (uint32_t)c.rql & 255u; pp -= 4 * (c.rql >> 8);
+        }
+        if (rec) { const int p = (int)(((const char *)tc - pp) >> 2); rec[i] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
+    }
+    VFZ_PUT(pc, pl);
+#undef VFZ_PUT
+    uint8_t *b = (uint8_t *)w;
+    for (; used > 0; used = used > 8 ? used - 8 : 0) { *b++ = (uint8_t)acc; acc >>= 8; }
+    return (unsigned)(b - (uint8_t *)wb);
+}
+static unsigned VFP_ATTR vfz_enc(const uint8_t *x, unsigned px, unsigned q, unsigned k, int32_t *t, uint32_t *wb) { return vfz_enc_i(x, px, q, k, t, wb, NULL); }
+static unsigned __attribute__((unused)) vfz_enc_rec(const uint8_t *x, unsigned px, unsigned q, unsigned k, int32_t *t, uint32_t *wb, uint8_t *rec) { return vfz_enc_i(x, px, q, k, t, wb, rec); }
+static int32_t *vfz_table(vf_t *s, unsigned q, unsigned k) {   /* the table of (q, k): its slot, cleared when it held another */
+    const unsigned sl = k % VFZ_SLOTS; int32_t *t = s->ztab + sl * VFZ_TN;
+    if (s->ztag[sl] != (uint16_t)(q << 4 | k)) { memset(t, 0, VFZ_TN * 4); s->ztag[sl] = (uint16_t)(q << 4 | k); s->z_tclr++; }
+    return t;
+}
+/* Check of a VFZ frame payload (header field 6, instead of a CRC-32: ~1 cycle per byte instead of 5.5): little-endian
+ * 32-bit words (the last one zero-padded), a = sum, b = sum of the running a (mod 2^32), check = a ^ (b rotated by 16).
+ * p 4-byte aligned.  Host: tools/vfz.py frame_sum. */
+static uint32_t __attribute__((unused)) vfz_sum(const uint8_t *p, unsigned n) {
+    const uint32_t *w = (const uint32_t *)p; uint32_t a = 0, b = 0; unsigned m = n / 4, i = 0;
+    for (; i + 4 <= m; i += 4) {
+        const uint32_t w0 = w[i], w1 = w[i + 1], w2 = w[i + 2], w3 = w[i + 3];
+        a += w0; b += a; a += w1; b += a; a += w2; b += a; a += w3; b += a;
+    }
+    for (; i < m; i++) { a += w[i]; b += a; }
+    if (n & 3u) { uint32_t t = 0; for (unsigned j = 0; j < (n & 3u); j++) t |= (uint32_t)p[4 * m + j] << (8 * j); a += t; b += a; }
+    return a ^ (b << 16 | b >> 16);
+}
+/* Decoder (host side; the tests check it against vfz_enc's rec): 0 = ok */
+static int __attribute__((unused)) vfz_dec(const uint8_t *o, unsigned len, unsigned px, uint8_t *x) {
+    if (len < VFZ_HDR + 1 || !o[0] || o[1] > 9 || !px) return -1;
+    const unsigned q = o[0], k = o[1], nbits = (len - VFZ_HDR) * 8; unsigned pos = 8;
+    const uint8_t *b = o + VFZ_HDR;
+#define VFZ_BIT() (pos < nbits ? (b[pos >> 3] >> (pos & 7)) & 1u : 2u)
+    int p = b[0]; x[0] = (uint8_t)p;
+    for (unsigned i = 1; i < px; i++) {
+        unsigned qu = 0, u = 0, bt;
+        while (qu < VFZ_ESC && (bt = VFZ_BIT()) == 1u) { qu++; pos++; }
+        if (qu < VFZ_ESC) {
+            if (VFZ_BIT() != 0u) return -1;
+            pos++; u = qu << k;
+            for (unsigned j = 0; j < k; j++) { bt = VFZ_BIT(); if (bt > 1u) return -1; u |= bt << j; pos++; }
+        } else for (unsigned j = 0; j < 10; j++) { bt = VFZ_BIT(); if (bt > 1u) return -1; u |= bt << j; pos++; }
+        unsigned r = (u + 1) >> 1; p += (u & 1u) ? -(int)(r * q) : (int)(r * q);
+        x[i] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p);
+    }
+#undef VFZ_BIT
+    return 0;
+}
+static inline unsigned vfz_mad(const uint8_t *x, unsigned px) {
+    unsigned mad = 0;
+    for (unsigned i = 1; i < px; i++) { int d = (int)x[i] - (int)x[i - 1], sg = d >> 31; mad += (unsigned)((d ^ sg) - sg); }
+    return mad;
+}
+/* Encode s->zbuf into o (payload, returns len) and adapt q (s->zg = q in Q8): target = budget per line + (bucket - half)
+ * / 1024 bytes (the bucket swings by thousands of bytes with the vertical blanking); q follows the error by 1/4096 per
+ * byte, so it moves over fields, not lines (each q change also clears the encoder tables). */
+static unsigned VFP_ATTR vfz_line(vf_t *s, unsigned mad, uint8_t *o, uint8_t *dbg) {   /* mad: vfz_mad of s->zbuf; dbg (tests): px input + px decoded pixels */
+    const uint8_t *x = s->zbuf; const unsigned px = s->px, cap = px + 1 > 255 ? 255 : px + 1;
+    if (!s->rate_Bps) s->zq = 1;   /* q follows zg with 3/4 hysteresis (each change clears the tables as they are used) */
+    else if (!s->zq || s->zg > (int32_t)(s->zq << 8) + 192 || s->zg < (int32_t)(s->zq << 8) - 192) s->zq = (unsigned)(s->zg + 128) >> 8;
+    unsigned q = s->zq < 1 ? 1 : s->zq > 255 ? 255 : s->zq, len;
+    if (dbg) memcpy(dbg, x, px);
+    for (;;) {
+        const uint32_t pe0 = DM_CYC();
+        const unsigned k = vfz_k(mad, q, px - 1); int32_t *t = vfz_table(s, q, k);
+        len = VFZ_HDR + (dbg ? vfz_enc_rec(x, px, q, k, t, (uint32_t *)s->zscr, dbg + px) : vfz_enc(x, px, q, k, t, (uint32_t *)s->zscr));
+        vf_prof[9] += DM_CYC() - pe0;
+        if (len <= cap || q == 255) { o[0] = (uint8_t)q; o[1] = (uint8_t)k; break; }
+        s->z_retry++; q = q * 2 > 255 ? 255 : q * 2;
+    }
+    if (len > cap) { o[0] = 255; o[1] = 0; s->zscr[0] = x[0]; memset(s->zscr + 1, 0, cap - 3); len = cap; }   /* flat line (not reached) */
+    memcpy(o + VFZ_HDR, s->zscr, len - VFZ_HDR);
+    if (s->rate_Bps) {
+        const int32_t tgt16 = s->zR16 + (s->bucket - 4096) / 64, err16 = (int32_t)(VFZ_REC + len) * 16 - tgt16;
+        int32_t g = s->zg + (int32_t)(((int64_t)s->zg * err16 + (err16 > 0 ? 32768 : -32768)) / 65536);
+        s->zg = g < 256 ? 256 : g > (255 << 8) ? (255 << 8) : g;
+    }
+    s->z_lines++; s->z_bytes += VFZ_REC + len; s->z_qsum += q;
+    return len;
+}
+/* VFZBENCH: one line at a fixed q, the per-line work of vfz_line after the slicer (encoder, copy) */
+static unsigned __attribute__((unused)) vfz_bench_enc(vf_t *s, unsigned mad, unsigned q, uint8_t *o) {
+    const unsigned px = s->px;
+    const unsigned k = vfz_k(mad, q, px - 1); int32_t *t = vfz_table(s, q, k);
+    unsigned len = VFZ_HDR + (s->zrec ? vfz_enc_rec(s->zbuf, px, q, k, t, (uint32_t *)s->zscr, s->zrec) : vfz_enc(s->zbuf, px, q, k, t, (uint32_t *)s->zscr));
+    if (len > px + 1) len = px + 1;
+    o[0] = (uint8_t)q; o[1] = (uint8_t)k; memcpy(o + VFZ_HDR, s->zscr, len - VFZ_HDR);
+    return len;
+}
+
+static inline int vf_shed(vf_t *s) {   /* CPU governor: drop this line? (sfrac/256 of the lines pass, evenly) */
+    s->sacc = (uint16_t)(s->sacc + s->sfrac);
+    if (s->sacc < 256) return 1;
+    s->sacc = (uint16_t)(s->sacc - 256); return 0;
+}
+DM_INLINE int32_t vf_mean_z(const vf_t *s, int32_t b0, int32_t b1) {      /* Q4 mean of z over bins [b0, b1) (constant length: no division) */
     int32_t a = 0; for (int32_t b = b0; b < b1; b++) a += s->bins[b];
     return s->pol * a * 16 / (b1 - b0);
 }
@@ -566,6 +874,7 @@ static unsigned DM_ATTR vf_block(vf_t *s, const uint32_t *w, unsigned n, uint32_
 static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *out, unsigned max_lines, int64_t defer, uint32_t c1) {
     const int64_t nb16 = (int64_t)nb << 16;
     unsigned nl = 0; uint32_t slice_cyc = 0; const uint64_t col0 = s->cyc_color;
+    s->obytes = 0;
     if (!s->locked) {
         int64_t f = vf_acquire(s, nb);
         if (f < 0) { s->acq_wait = 3; s->cyc_sync += DM_CYC() - c1; return 0; }
@@ -581,11 +890,13 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
         if (pl + defer >= nb16) break;                   /* edge search needs the next block / window */
         if (pl < -act0) {                                  /* line fell into the gap */
             s->pred += T; s->line_ctr++; s->lines++; s->prev_seen = 0;
-            if (s->vlocked) s->lineno = s->lineno % nlines + 1;
+            if (s->vlocked) s->lineno = s->lineno >= nlines ? 1 : s->lineno + 1;
             s->since_vs++; continue;
         }
         int32_t re8 = 0, rlen = 0, pb = (int32_t)(pl >> 16);   /* first run >= 1.6 us (or open) starting inside +-W */
+        uint32_t pc0 = DM_CYC(); const uint32_t pcl = pc0, sl0 = slice_cyc; const uint64_t co0 = s->cyc_color;
         int found = vf_run_in(s->bins, nb, s->pol, t4, pb - 3, pb + 4, 8, &re8, &rlen);
+        uint32_t pc1 = DM_CYC(); vf_prof[0] += pc1 - pc0; vf_prof[4]++;
         if (found && (((int64_t)re8 << 8) < pl - W || ((int64_t)re8 << 8) > pl + W)) found = 0;
         /* line reference: flywheel + 1/4 of the measured edge error (PLL; noisy edges at low CNR) */
         int64_t emeas = found ? (int64_t)re8 << 8 : pl, e = pl + (emeas - pl) / 4;
@@ -594,7 +905,8 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
             flags |= VF_F_SYNC; s->miss_run = 0; s->l_sync++;
             int64_t ea = s->blk0 + emeas, k = s->line_ctr - s->last_meas_line;
             if (s->last_meas != INT64_MIN && k >= 1 && k <= 8) {
-                int64_t per = (int32_t)(ea - s->last_meas) / (int32_t)k, nom = VF_T16[s->std];   /* < 2^28: 32-bit division */
+                const int32_t dm = (int32_t)(ea - s->last_meas);
+                int64_t per = k == 1 ? dm : dm / (int32_t)k, nom = VF_T16[s->std];   /* < 2^28: 32-bit division (k 1: none) */
                 s->T16 += (int32_t)((per - s->T16) / 16);
                 if (s->T16 > nom + nom / 200) s->T16 = (int32_t)(nom + nom / 200);
                 if (s->T16 < nom - nom / 200) s->T16 = (int32_t)(nom - nom / 200);
@@ -602,16 +914,20 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
             s->last_meas = ea; s->last_meas_line = s->line_ctr;
             int32_t len = rlen, eb = (int32_t)(e >> 16);
             if (len >= 17 && len <= 30 && eb + 5 >= 0 && eb + 46 <= (int32_t)nb) {   /* H sync: track tip/blank */
+                uint32_t pc2 = DM_CYC();
                 s->tip16 += (vf_mean_z(s, eb + 5, eb + 18) - s->tip16) / 16;
                 s->blank16 += (vf_mean_z(s, eb + 40, eb + 46) - s->blank16) / 16;
                 if (s->blank16 - s->tip16 < 64) s->blank16 = s->tip16 + 64;
+                vf_prof[2] += DM_CYC() - pc2;
             }
         } else { s->l_fly++; s->miss_run++; }
         /* vertical sync: broad pulses (> 15 us) at the line start (h0) / half a line later (h1).
          * PAL: (E,B) = 313, (B,E) = 3, (B,B) after a seen line without broad pulse = 1.
          * NTSC: (E,B) = 266, (B,E) = 269, (B,B) after such a line = 4.  The first match of a field wins. */
+        uint32_t pc3 = DM_CYC();
         int h0 = vf_broad(s->bins, nb, s->pol, t4 / 4, (int32_t)(e >> 16));
         int h1 = vf_broad(s->bins, nb, s->pol, t4 / 4, (int32_t)((e + T / 2) >> 16));
+        vf_prof[1] += DM_CYC() - pc3;
         if (s->since_vs > 100 && (h0 > 0 || h1 > 0)) {
             unsigned ln = 0;
             if (h0 == 0 && h1 > 0) ln = s->std == 1 ? 313 : 266;
@@ -635,28 +951,42 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
         int64_t a0 = e + act0;
         if (a0 < 0 || a0 + actL > nb16) s->l_drop_cut++;
         else if ((s->sel & VF_SEL_NOVBI) && (flags & VF_F_VBI)) s->l_vbi++;
-        else if (s->rate_Bps && s->bucket < (int32_t)(VF_REC + s->px)) s->l_drop_rate++;
+        else if (vf_shed(s)) { s->l_drop_cpu++; if (s->rate_Bps) s->bucket -= s->z ? s->zest : (int32_t)(VF_REC + s->px); }   /* (its budget share is spent: q does not drop) */
+        else if (s->rate_Bps && s->bucket < (s->z ? s->zest : (int32_t)(VF_REC + s->px))) s->l_drop_rate++;
         else if (nl < max_lines) {
             uint32_t q0 = DM_CYC();
-            if (s->rate_Bps) s->bucket -= (int32_t)(VF_REC + s->px);
-            uint8_t *o = out + nl * (VF_REC + s->px);
+            uint8_t *o = out + s->obytes;
             /* bins are 0.2 us: 1/16 us = 3.2 bins/65536 per Q16 unit -> multiply by round(3.2 * 2^16) / 2^32 */
             uint32_t t16 = (uint32_t)(t0_16 + ((e * 209715) >> 32));
             o[0] = (uint8_t)(s->vlocked ? s->lineno : 0); o[1] = (uint8_t)((s->vlocked ? s->lineno : 0) >> 8);
             o[2] = (uint8_t)flags; o[3] = s->fieldcnt;
-            o[4] = (uint8_t)t16; o[5] = (uint8_t)(t16 >> 8); o[6] = (uint8_t)(t16 >> 16); o[7] = (uint8_t)(t16 >> 24);
-            vf_slice(s, nb, a0, actL, o + VF_REC);
+            o[4] = (uint8_t)t16; o[5] = (uint8_t)(t16 >> 8);
+            unsigned rb;
+            if (s->z) {
+                const unsigned mad = vf_slice_m(s, nb, a0, actL, s->zbuf);
+                vf_prof[7] += DM_CYC() - q0;
+                unsigned len = vfz_line(s, mad, o + VFZ_REC, s->zrec ? s->zrec + nl * 2 * s->px : NULL);
+                o[6] = (uint8_t)len; rb = VFZ_REC + len; s->zest = (int32_t)rb;
+            } else {
+                o[6] = (uint8_t)(t16 >> 16); o[7] = (uint8_t)(t16 >> 24);
+                vf_slice(s, nb, a0, actL, o + VF_REC);
+                rb = VF_REC + s->px;
+            }
+            if (s->rate_Bps) s->bucket -= (int32_t)rb;
+            s->obytes += rb;
             nl++; s->l_out++;
             slice_cyc += DM_CYC() - q0;
         } else s->l_drop_rate++;
         if (s->vc && s->src) vc_line(s, e, flags, t0_16);         /* colour (PARLIO windows only, see vf_block_p8) */
         s->pred = s->blk0 + e + T; s->line_ctr++;
-        if (s->vlocked) s->lineno = s->lineno % nlines + 1;
+        if (s->vlocked) s->lineno = s->lineno >= nlines ? 1 : s->lineno + 1;
         s->since_vs++;
+        vf_prof[5] += DM_CYC() - pcl - (slice_cyc - sl0) - (uint32_t)(s->cyc_color - co0); vf_prof[6] += slice_cyc - sl0;
         if (s->miss_run > 48) { s->locked = 0; s->vlocked = 0; s->relocks++; break; }
     }
     uint32_t c2 = DM_CYC();
     s->cyc_slice += slice_cyc; s->cyc_sync += (c2 - c1) - slice_cyc - (uint32_t)(s->cyc_color - col0);
+    vf_prof[3] += (c2 - c1) - slice_cyc - (uint32_t)(s->cyc_color - col0);
     s->done16 = s->pred;
     return nl;
 }
@@ -723,6 +1053,7 @@ static unsigned DM_ATTR vf_block_p8(vf_t *s, const uint8_t *x, unsigned n, uint3
     const unsigned nbn = n / 8;
     uint32_t c0 = DM_CYC();
     unsigned keep = 0;
+    s->obytes = 0;
     if (!s->have_blk) { s->have_blk = 1; s->sabs = 0; s->prev_n = 0; s->pinit = 1; s->done16 = 0; }
     s->sabs += gap_in;
     if (gap_in) { s->prev_n = 0; s->pinit = 1; }
@@ -730,8 +1061,10 @@ static unsigned DM_ATTR vf_block_p8(vf_t *s, const uint8_t *x, unsigned n, uint3
     s->blk0 = ((s->sabs >> 3) - (int64_t)keep) << 16;
     s->blocks++; s->samples += n;
     if (s->rate_Bps) {
-        s->bucket += (int32_t)(((uint64_t)(n + gap_in) * s->rate_Bps) / 40000000u);
+        s->bucket += (int32_t)(((uint64_t)(n + (s->z ? 0 : gap_in)) * s->rate_Bps) / 40000000u);   /* VFMZ: lost input is no budget for q */
         if (s->bucket > 8192) s->bucket = 8192;
+        if (s->bucket < -8192) s->bucket = -8192;
+        if (s->z) s->zR16 = (int32_t)(((uint64_t)s->rate_Bps * (uint32_t)s->T16) / 20480000000ull);   /* 16 * rate * T */
     }
     if (s->vc && s->vc->rate) {
         s->vc->bucket += (int32_t)(((uint64_t)(n + gap_in) * s->vc->rate) / 40000000u);

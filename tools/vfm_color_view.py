@@ -35,6 +35,12 @@ def parse_luma(data, n, px):
     return out
 
 
+def parse_luma_z(data, n, px):
+    """VFZ frame (VFMZ): compressed records, t16 only the low 16 bits"""
+    from vfz import decode_records
+    return [dict(line=l, flags=f, fc=fc, t16=t, px=np.frombuffer(p, np.uint8)) for l, f, fc, t, p in decode_records(data, n, px)]
+
+
 def parse_color(data, n, nseg):
     out = []; rec = 10 + 2 * nseg
     for j in range(n):
@@ -154,6 +160,9 @@ def live(a):
     if a.freq:
         print(d.ask(f"FREQ {int(a.freq)}"))
     print(d.ask(f"GAIN MANUAL {a.gain}"))
+    if a.z and "VFMZ" not in caps:
+        raise SystemExit("firmware without VFMZ: " + d.ask("FWOPT?"))
+    if "VFMZ" in caps: print("VFMZ", d.ask(f"VFMZ {1 if a.z else 0}"))
     px = auto_px(a.kbps, a.every, a.nseg) if a.px == "auto" else int(a.px)
     cmd = f"VFM 2 0 {px} {a.std} {a.pol} 1 {a.kbps} {a.nseg} {a.every} {a.step}"
     print(">", cmd)
@@ -174,7 +183,17 @@ def live(a):
         h = d.line(10).split()
         if h[0] == "END":
             print(" ".join(h)); break
-        if h[0] == "VFL":
+        if h[0] == "VFZ":
+            n, p, nbytes = int(h[3]), int(h[4]), int(h[10]); data = d.read(nbytes); nb += len(data) + 64
+            if __import__("vfz").frame_sum(data) != int(h[6], 16): print("SUM VFZ"); continue
+            st = int(h[9])
+            if pic is None and st & 1:
+                pic = Picture(p, a.nseg, ntsc=bool(st & 4)); pic.smooth = a.smooth; pic.vsmooth = a.vsmooth
+            for L in parse_luma_z(data, n, p):
+                if pic: pic.add_luma(L)
+                if a.save_raw: rawl.append(L)
+            nl += n
+        elif h[0] == "VFL":
             n, p = int(h[3]), int(h[4]); data = d.read(n * (8 + p)); nb += len(data) + 60
             if zlib.crc32(data) != int(h[6], 16): print("CRC VFL"); continue
             st = int(h[9])
@@ -203,10 +222,12 @@ def live(a):
             shots += 1; pic.save(f"{a.out}_t{shots:02d}", acc=a.acc)
     dt = time.time() - t0
     dstat = d.ask("DSTAT?"); pstat = d.ask("PSTAT?")
+    if "VFMZ" in caps: vfmz = d.ask("VFMZ?"); d.ask("VFMZ 0")
+    else: vfmz = None
     d.close()
     res = dict(cmd=cmd, px=px, seconds=round(dt, 1), luma_lines_per_s=round(nl / dt), color_lines_per_s=round(nc / dt), kB_per_s=round(nb / dt / 1000, 1),
                every_median=float(np.median(everys)) if everys else None, every_minmax=[min(everys), max(everys)] if everys else None,
-               dstat=dstat, pstat=pstat)
+               dstat=dstat, pstat=pstat, vfmz=vfmz)
     print(res)
     if pic is not None:
         res["png"] = pic.save(a.out, acc=a.acc)
@@ -249,6 +270,7 @@ def main():
                    "the C5 PARLIO data the per-line reference is better: burst and chroma phase move together from line to line)")
     l.add_argument("--vsmooth", type=int, default=6, help="vertical chroma low-pass (rows of the frame, default 6)")
     l.add_argument("--save-raw", dest="save_raw", action="store_true", help="also store all records (<out>_raw.json)")
+    l.add_argument("--z", action="store_true", help="compressed luma records (VFMZ): all lines at px 128 within ~850 kB/s")
     f = sp.add_parser("files"); f.add_argument("luma"); f.add_argument("color"); f.add_argument("px"); f.add_argument("nseg"); f.add_argument("out")
     f.add_argument("--acc", action="store_true"); f.add_argument("--smooth", action="store_true"); f.add_argument("--vsmooth", type=int, default=6)
     a = ap.parse_args()

@@ -35,6 +35,7 @@
 #include "esp_rom_gpio.h"
 #include "soc/gpio_sig_map.h"
 #include "soc/gpio_reg.h"
+#include "crc_fast.h"
 
 /* ------------------------------------------------------------ routing */
 /* Default pads: header pads on the ESP32-C5-DevKitC-1 and the XIAO ESP32-C5 (not USB 13/14, flash/PSRAM 15-22,
@@ -578,6 +579,18 @@ static bool stream_run_p8(unsigned bits, unsigned R1, unsigned R2, int32_t offse
 #define ESPSOUP_VFM_PARLIO_DEFAULT 1
 #endif
 static unsigned vfm_src = ESPSOUP_VFM_PARLIO_DEFAULT;   /* VFMSRC: 1 = PARLIO, 0 = dump engine (c5_demod.h) */
+static unsigned vfz_mode;                                /* VFMZ: 1 = compressed line records (VFZ frames, see vfz_enc) */
+static uint32_t vfm_lagh[8]; static uint16_t vfm_fmin;
+/* last VFM run, per block, in 1/4-block CPU budgets (6 cycles per byte: 49152 cycles), bins <1/4 .. <1, <1.25, <1.5,
+ * <2, more: [0] vf_block_p8 (discriminator, sync, slicer, encoder), [1] frame output, [2] the time outside the loop
+ * body when the next block was already complete (no waiting: BitScrambler handover and diagnostics, interrupts);
+ * vfm_tmax: the largest of each */
+static uint32_t vfm_th[3][8], vfm_tmax[3];
+static inline void vfm_tadd(unsigned i, uint32_t cyc) {
+    const uint32_t q = cyc / (PE_BLK * 6 / 4);
+    vfm_th[i][q < 4 ? q : q < 5 ? 4 : q < 6 ? 5 : q < 8 ? 6 : 7]++;
+    if (cyc > vfm_tmax[i]) vfm_tmax[i] = cyc;
+}   /* last VFM run: ring backlog after each block (1/2-block bins, last = more), lowest slice fraction */
 #define PFR 4u
 /* VFMCOLOR: automatic colour line rate.  Colour every n-th line, n not a multiple of 3, 5 or 7, so that n and the
  * frame length (625 = 5^4, 525 = 3 * 5^2 * 7) are coprime and the coloured lines move by one line per frame (every
@@ -601,8 +614,9 @@ typedef struct {
     bitscrambler_handle_t h; uint8_t *d[2]; uint32_t n;
     const uint8_t *x; uint32_t gap, cons0; int64_t t16;                         /* block in the BitScrambler */
     uint32_t errs, short_out, late; uint64_t wait_us, cpu_cyc;
-    uint32_t chk, chk_bad, chk_first;                                         /* every 256th block: steps vs CPU model */
-    int16_t *sa, *sb; uint32_t sh_n, sh_bins, sh_wrap, sh_big; int64_t sh_sum; /* every 16th block: bins vs vf_disc_p8 */
+    uint32_t chk, chk_bad, chk_first;                                         /* every 128th block on: steps vs CPU model */
+    int16_t *sa, *sb; uint32_t sh_n, sh_bins, sh_wrap, sh_big; int64_t sh_sum; /* every 16th block on: bins vs vf_disc_p8 */
+    uint8_t chk_j, sh_j;    /* next 1/8 slice (8: idle); one slice per block when the CPU is ahead (~0.1 block each) */
 } vbs_t;
 static vbs_t vbs_last; static bool vbs_have;
 /* GDMA arbitration: all channels default to priority 0 (round robin); with the BitScrambler's two channels reading
@@ -656,24 +670,34 @@ static const uint8_t *vbs_next(pe_t *e, vbs_t *v, vf_t *s, uint32_t *gap, int64_
         v->x = x; v->gap = g; v->t16 = t; v->cons0 = e->cons - PE_BLK; v->n++;
         if (had) {
             s->bsd = (const int8_t *)v->d[slot ^ 1u] + 1; *gap = pg; *t16 = pt; *cons0 = pc;
-            if ((v->n & 254u) == 128u) {               /* live check, both output buffers: steps of px vs the CPU model */
-                unsigned bad = 0, first = 0, qp = vf_q5(vf_ptab[px[3]]);
-                for (unsigned g = 1; g < PE_BLK / 4; g++) {
+            /* The diagnostics, a whole block each (~0.8 block of CPU), are spread over eight consecutive blocks, 1/8 of
+             * each (a different part, both output buffers): with the backlog before this block < 1.5 blocks. */
+            if ((v->n & 127u) == 0 && v->chk_j >= 8) v->chk_j = 0;
+            if ((v->n & 15u) == 0 && v->sh_j >= 8) v->sh_j = 0;
+            const bool idle_ok = (uint32_t)(pc_rx.prod - e->cons) < PE_BLK / 2;
+            if (v->chk_j < 8 && idle_ok) {             /* live check: steps of px vs the CPU model */
+                const unsigned j = v->chk_j++, g0 = j ? j * (PE_BLK / 32) : 1, g1 = (j + 1) * (PE_BLK / 32);
+                unsigned bad = 0, first = 0, qp = vf_q5(vf_ptab[px[4 * (g0 - 1) + 3]]);
+                for (unsigned g = g0; g < g1; g++) {
                     unsigned q = vf_q5(vf_ptab[px[4 * g + 3]]);
                     if (s->bsd[g] != vf_step5(q, qp, s->bsk)) { if (!bad) first = g; bad++; }
                     qp = q;
                 }
-                v->chk++; if (bad) { v->chk_bad++; if (!v->chk_first) v->chk_first = first | (bad << 16) | ((slot ^ 1u) << 31); }
+                if (j == 7) v->chk++;
+                if (bad) { v->chk_bad++; if (!v->chk_first) v->chk_first = first | (bad << 16) | ((slot ^ 1u) << 31); }
             }
-            if ((v->n & 30u) == 16u) {                 /* shadow: bins of px from the BitScrambler steps vs vf_disc_p8 */
-                unsigned pa = vf_ptab[px[3]], pb = vf_q5(pa);
-                vf_disc_p8(px, PE_BLK / 8, vf_ptab, &pa, v->sa);
-                vf_disc_bs(px, s->bsd, PE_BLK / 8, vf_ptab, &pb, s->bsk, v->sb);
-                for (unsigned b = 1; b < PE_BLK / 8; b++) {
+            else if (v->sh_j < 8 && idle_ok) {         /* shadow: bins of px from the BitScrambler steps vs vf_disc_p8 */
+                const unsigned j = v->sh_j++, nb = PE_BLK / 64, b0 = j * nb;
+                const uint8_t *xs = px + 8 * b0;
+                unsigned pa = vf_ptab[b0 ? xs[-1] : xs[3]], pb = vf_q5(pa);
+                vf_disc_p8(xs, nb, vf_ptab, &pa, v->sa);
+                vf_disc_bs(xs, s->bsd + 2 * b0, nb, vf_ptab, &pb, s->bsk, v->sb);
+                for (unsigned b = b0 ? 0 : 1; b < nb; b++) {
                     int df = v->sb[b] - v->sa[b];
                     v->sh_sum += df; if (df > 128 || df < -128) v->sh_wrap++; else if (df > 16 || df < -16) v->sh_big++;
                 }
-                v->sh_n++; v->sh_bins += PE_BLK / 8 - 1;
+                if (j == 7) v->sh_n++;
+                v->sh_bins += nb - (b0 ? 0 : 1);
             }
             if (vfm_src == 3) s->bsd = NULL;           /* VFMSRC 3: pipeline as 2, CPU discriminator */
             return px;
@@ -681,6 +705,49 @@ static const uint8_t *vbs_next(pe_t *e, vbs_t *v, vf_t *s, uint32_t *gap, int64_
     }
 }
 #endif
+/* VFL / VFZ frame header without snprintf (~10900 cycles for this line, VFZBENCH frame): the same text as
+ * "%s %u %lld %u %u %u %08x %d %d %u[ %u]\n". */
+static char *vfm_pu(char *o, uint32_t v) {
+    char t[10]; unsigned n = 0;
+    do { t[n++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+    while (n) *o++ = t[--n];
+    return o;
+}
+static char *vfm_pi(char *o, int32_t v) { if (v < 0) { *o++ = '-'; return vfm_pu(o, 0u - (uint32_t)v); } return vfm_pu(o, (uint32_t)v); }
+static char *vfm_pi64(char *o, int64_t v) {
+    if (v < 0) { *o++ = '-'; v = -v; }
+    const uint64_t u = (uint64_t)v;
+    if (u < 1000000000u) return vfm_pu(o, (uint32_t)u);
+    o = vfm_pu(o, (uint32_t)(u / 1000000000u));
+    uint32_t r = (uint32_t)(u % 1000000000u);
+    for (int k = 8; k >= 0; k--) { o[k] = (char)('0' + r % 10u); r /= 10u; }
+    return o + 9;
+}
+static int vfm_hdr(char *h, bool z, uint32_t seq, int64_t t_us, unsigned nl, unsigned px, uint32_t gap, uint32_t crc, int32_t tip, int32_t blank,
+                   unsigned st, unsigned bytes) {
+    char *o = h;
+    *o++ = 'V'; *o++ = 'F'; *o++ = z ? 'Z' : 'L'; *o++ = ' ';
+    o = vfm_pu(o, seq); *o++ = ' '; o = vfm_pi64(o, t_us); *o++ = ' '; o = vfm_pu(o, nl); *o++ = ' '; o = vfm_pu(o, px); *o++ = ' ';
+    o = vfm_pu(o, gap); *o++ = ' ';
+    for (int k = 7; k >= 0; k--) { const unsigned d = (crc >> (4 * k)) & 15u; *o++ = (char)(d < 10 ? '0' + d : 'a' + d - 10); }
+    *o++ = ' '; o = vfm_pi(o, tip); *o++ = ' '; o = vfm_pi(o, blank); *o++ = ' '; o = vfm_pu(o, st);
+    if (z) { *o++ = ' '; o = vfm_pu(o, bytes); }
+    *o++ = '\n'; *o = 0;
+    return (int)(o - h);
+}
+/* The USB link drains less than the nominal rate (full speed: ~765 kB/s measured with VFM frames): a full output ring
+ * loses whole frames (~22 lines in a row).  After each frame the effective rate (bucket refill and VFMZ target) is a
+ * function of the ring fill, smoothed by 1/4: the requested rate up to 1/4 full, falling linearly to half of it at
+ * 3/4.  (No accumulation: the VFMZ q follows over fields, an integrating rule wound down to half while the ring was
+ * still full and over-compressed, q 17 instead of ~8.)  Equilibrium where the rate matches the link, ~1/3 full. */
+static void vfm_usb_adapt(vf_t *s) {
+    if (!vfm_rate0) return;
+    const unsigned u = ring_used(), lo = st_ring_size / 4, hi = st_ring_size / 4 * 3;
+    const uint32_t tgt = u <= lo ? vfm_rate0 : u >= hi ? vfm_rate0 / 2 : vfm_rate0 - (uint32_t)((uint64_t)(vfm_rate0 / 2) * (u - lo) / (hi - lo));
+    const uint32_t r = (3u * (uint32_t)s->rate_Bps + tgt) / 4;
+    s->rate_Bps = r;
+    if (r < vfm_rate_min) vfm_rate_min = r;
+}
 static bool vfm_run_p8(vf_t *s) {
     s->fin = 20000000; s->src = 1;
     if (!vf_init(s)) { reply("ERR vfm_args\n"); return false; }
@@ -694,13 +761,16 @@ static bool vfm_run_p8(vf_t *s) {
     uint8_t *tab = dm_fast_alloc(256), *out = dm_fast_alloc(maxl * rec), *cout = vc ? dm_fast_alloc(maxl * crec) : NULL;
     int16_t *bins = dm_fast_alloc((VFP_KEEP + PE_BLK / 8 + 4) * sizeof(int16_t));
     vf_run_t *runs = heap_caps_malloc(384 * sizeof(vf_run_t), MALLOC_CAP_8BIT);
-    bool ring = tab && out && bins && runs && (!vc || cout) && ring_open_sz(16384);
+    uint8_t *zscr = vfz_mode ? heap_caps_malloc(VFZ_TAB * 4 + 4 * s->px + 8 + 260, MALLOC_CAP_8BIT) : NULL;   /* VFMZ table + encoder scratch */
+    uint32_t *spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT);   /* fast slicer scratch (without it: the reference slicer) */
+    bool ring = tab && out && bins && runs && (!vc || cout) && (!vfz_mode || zscr) && ring_open_sz(16384);
     if (!ring) {
-        free(tab); free(out); free(bins); free(runs); free(cout);
+        free(tab); free(out); free(bins); free(runs); free(cout); free(zscr); free(spfx);
         char e[64]; snprintf(e, sizeof(e), "ERR vfm_memory %u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)); reply(e); return false;
     }
     memcpy(tab, vf_ptab, 256);
-    s->tab = tab; s->bins = bins; s->runs = runs; s->maxruns = 384;
+    s->tab = tab; s->bins = bins; s->runs = runs; s->maxruns = 384; s->spfx = spfx; s->spfxn = spfx ? VF_SPFX : 0;
+    s->z = vfz_mode; s->zbuf = zscr ? zscr + VFZ_TAB * 4 + 4 * s->px + 8 : NULL;   /* (px + 1 bytes: the encoder reads x[px]) */ s->ztab = (int32_t *)zscr; memset(s->ztag, 0xff, sizeof(s->ztag)); s->zq = 0; s->zscr = zscr ? zscr + VFZ_TAB * 4 : NULL; s->zrec = NULL; s->zg = 4 << 8; s->zest = (int32_t)(VFZ_REC + s->px / 2);
     if (vc) { vc->out = cout; vc->max = maxl; vc->n = 0; s->vc = vc; }
     uint32_t c_drop_seen = 0; unsigned quiet = 0; int32_t w_ema = 0;
     static pe_t e;
@@ -711,7 +781,7 @@ static bool vfm_run_p8(vf_t *s) {
     s->bsk = vbs_k;
     if (bsm) {
         esp_err_t be = vbs_open(&vb);
-        if (be) { ring_close(); free(tab); free(out); free(bins); free(runs); free(cout); snprintf(h, sizeof(h), "ERR vfm_bitscrambler %d\n", (int)be); reply(h); return false; }
+        if (be) { ring_close(); free(tab); free(out); free(bins); free(runs); free(cout); free(zscr); free(spfx); snprintf(h, sizeof(h), "ERR vfm_bitscrambler %d\n", (int)be); reply(h); return false; }
     }
 #endif
     pc_level_robust = true;
@@ -724,7 +794,7 @@ static bool vfm_run_p8(vf_t *s) {
 #if defined(C5_BS_PROBE)
         if (bsm) vbs_close(&vb);
 #endif
-        ring_close(); free(tab); free(out); free(bins); free(runs); reply("ERR vfm_parlio\n"); return false;
+        ring_close(); free(tab); free(out); free(bins); free(runs); free(cout); free(zscr); free(spfx); reply("ERR vfm_parlio\n"); return false;
     }
     if (vc) {   /* colour: 4 more fields in the OK line (nseg, every or 0 = automatic, step, colour budget); own 1/8 of the USB budget */
         vc->rate = s->rate_Bps / 8;
@@ -733,7 +803,10 @@ static bool vfm_run_p8(vf_t *s) {
         s->rate_Bps -= vc->rate;
     } else snprintf(h, sizeof(h), "OK VFM %u %u %u %u %u %u %u %u\n", s->fin, s->D, s->px, s->std_force, s->pol_force, s->sel, s->rate_Bps, PE_BLK);
     reply(h);
-    uint32_t seq = 0, overruns = 0, pend_gap = 0, idle = 0; unsigned fnl = 0, fb = 0; int64_t ft_us = 0;
+    uint32_t seq = 0, overruns = 0, pend_gap = 0, idle = 0; unsigned fnl = 0, fb = 0, fbytes = 0; int64_t ft_us = 0;
+    int32_t lag_ema = 0; memset(vfm_lagh, 0, sizeof(vfm_lagh)); vfm_fmin = 256;
+    vfm_rate0 = vfm_rate_min = s->rate_Bps;
+    memset(vfm_th, 0, sizeof(vfm_th)); memset(vfm_tmax, 0, sizeof(vfm_tmax)); uint32_t c_end = 0;
     const char *why = "stop";
     int64_t last_progress = esp_timer_get_time(); unsigned last_tail = 0;
     for (;;) {
@@ -746,34 +819,53 @@ static bool vfm_run_p8(vf_t *s) {
 #endif
         if (!x) { why = "capture_error"; break; }
         uint32_t c1 = esp_cpu_get_cycle_count();
+        if (c_end) vfm_tadd(2, c1 - c_end);
         if (!fb) ft_us = t16 / 16;
         pend_gap += gap;
-        fnl += vf_block_p8(s, x, PE_BLK, gap, t16, out + fnl * rec, maxl - fnl);
+        fnl += vf_block_p8(s, x, PE_BLK, gap, t16, out + fbytes, maxl - fnl);
+        fbytes += s->obytes;
+        vfm_tadd(0, esp_cpu_get_cycle_count() - c1);
 #if defined(C5_BS_PROBE)
         if (bsm) { if ((uint32_t)(pc_rx.prod - cons0) > PE_RING) { e.late++; vb.late++; } vb.cpu_cyc += esp_cpu_get_cycle_count() - c1; }
         else
 #endif
         pe_done(&e);
+        {   /* CPU governor on the ring backlog after the block (the ring laps at ~5 blocks): the fraction of lines sliced
+             * (sfrac/256, drops spread evenly) follows the backlog's EMA (1/8 per block, 1/256-block units): -8 above
+             * 2 blocks, +4 below 1.5; a backlog above 4 blocks takes 64 at once.  Lines are dropped rather than input
+             * samples (which cost the sync). */
+            const uint32_t lag = pc_rx.prod - e.cons; int f = s->sfrac;
+            const int32_t l256 = (int32_t)(((uint64_t)lag * 256) / PE_BLK);
+            lag_ema += (l256 - lag_ema) / 8;
+            vfm_lagh[l256 >= 7 * 128 ? 7 : l256 / 128]++;
+            if (l256 > 8 * 128) f -= 64;
+            else if (lag_ema > 4 * 128) f -= 8;
+            else if (lag_ema < 3 * 128) f += 4;
+            s->sfrac = (uint16_t)(f < 0 ? 0 : f > 256 ? 256 : f);
+            if (s->sfrac < vfm_fmin) vfm_fmin = s->sfrac;
+        }
+        const uint32_t c_fr = esp_cpu_get_cycle_count();
         if (++fb >= PFR || fnl + 6 > maxl) {
             if (fnl || ++idle >= 12) {        /* idle frames (nlines 0) keep the host informed while unlocked */
-                unsigned bytes = fnl * rec;
-                uint32_t crc = esp_rom_crc32_le(0, out, bytes);
-                int hl = snprintf(h, sizeof(h), "VFL %" PRIu32 " %" PRId64 " %u %u %" PRIu32 " %08" PRIx32 " %" PRId32 " %" PRId32 " %u\n", seq, ft_us, fnl, s->px,
-                                  pend_gap, crc, vf_khz(s, s->tip16), vf_khz(s, s->blank16), vf_state(s));
+                unsigned bytes = fbytes;
+                const uint32_t crc = s->z ? vfz_sum(out, bytes) : crcf(0, out, bytes);   /* VFZ: word sum, VFL: CRC-32 */
+                const int hl = vfm_hdr(h, s->z, seq, ft_us, fnl, s->px, pend_gap, crc, vf_khz(s, s->tip16), vf_khz(s, s->blank16), vf_state(s), bytes);
                 if (!ring_frame(h, hl, out, bytes)) overruns++;
+                vfm_usb_adapt(s);
                 seq++; pend_gap = 0; idle = 0;
             }
             if (vc && vc->n) {                /* colour records of the same blocks (VFMCOLOR) */
                 unsigned cb = vc->n * crec;
-                uint32_t crc = esp_rom_crc32_le(0, cout, cb);
+                uint32_t crc = crcf(0, cout, cb);
                 /* same layout as VFL where it matters: payload = n * (8 + f[4]) bytes, CRC in field 6, one seq for both */
                 int hl = snprintf(h, sizeof(h), "VFC %" PRIu32 " %" PRId64 " %u %u %u %08" PRIx32 " %u\n", seq, ft_us, vc->n, crec - 8, vc->every, crc, vc->step);
                 if (!ring_frame(h, hl, cout, cb)) overruns++;
                 seq++; vc->n = 0;
             }
-            fnl = 0; fb = 0;
+            fnl = 0; fb = 0; fbytes = 0;
         }
         uint32_t wc = esp_cpu_get_cycle_count() - c1;
+        vfm_tadd(1, esp_cpu_get_cycle_count() - c_fr);
         if (cauto) {   /* colour line governor on the ring backlog after this block (the CPU keeps up <=> backlog ~0-1 block;
                         * interrupts add spikes; measured after the block, so ~1 block is normal): EMA (1/16) above 3 blocks, a backlog above 5 blocks or dropped colour records ->
                         * fewer colour lines; EMA below 1.5 blocks over 16 blocks -> more */
@@ -792,6 +884,7 @@ static bool vfm_run_p8(vf_t *s) {
         char l[48]; if (burst_serial_poll_run_line(l, sizeof(l))) break;
         if (st_tail != last_tail || !ring_used()) { last_tail = st_tail; last_progress = esp_timer_get_time(); }
         if (esp_timer_get_time() - last_progress > 2000000) { why = "stalled"; break; }
+        c_end = (uint32_t)(pc_rx.prod - e.cons) >= PE_BLK ? esp_cpu_get_cycle_count() : 0;   /* outside time only when no wait is due */
     }
 #if defined(C5_BS_PROBE)
     if (bsm && vbs_prio_ch >= 0) ahb_dma_ll_rx_set_priority(&AHB_DMA, (uint32_t)vbs_prio_ch, 0);
@@ -808,7 +901,7 @@ static bool vfm_run_p8(vf_t *s) {
              s->lines, s->l_out, s->l_drop_rate, why);
     burst_serial_drain_stop();
     reply(h);
-    free(tab); free(bins); free(runs); free(out); free(cout);
+    free(tab); free(bins); free(runs); free(out); free(cout); free(zscr); free(spfx);
     return true;
 }
 
@@ -830,11 +923,12 @@ static void vc_data(const char *args) {
     if (!tab || !out || !cout || !bins || !runs || !buf) { free(tab); free(out); free(cout); free(bins); free(runs); reply("ERR vcdata_memory\n"); return; }
     memcpy(tab, vf_ptab, 256);
     vs.tab = tab; vs.bins = bins; vs.runs = runs; vs.maxruns = 384;
+    vs.spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT); vs.spfxn = vs.spfx ? VF_SPFX : 0;
     vc_cfg.out = cout; vc_cfg.max = maxl; vc_cfg.n = 0; vc_cfg.rate = 0; vs.vc = &vc_cfg;
     if (pc_dccal) dc_calibrate();
     int64_t t0 = 0;
     esp_err_t err = pc_snap(buf, n, pc_map, 0, &t0);
-    if (err) { char m[48]; snprintf(m, sizeof(m), "ERR vcdata %d\n", (int)err); reply(m); free(tab); free(out); free(cout); free(bins); free(runs); return; }
+    if (err) { char m[48]; snprintf(m, sizeof(m), "ERR vcdata %d\n", (int)err); reply(m); free(tab); free(out); free(cout); free(bins); free(runs); free(vs.spfx); vs.spfx = NULL; return; }
     unsigned nl = vf_block_p8(&vs, buf, n, 0, t0 * 16, out, maxl);
     char h[160];
     snprintf(h, sizeof(h), "PDATA %u %08" PRIx32 " %" PRId64 " %d %" PRIu32 "\n", n, esp_rom_crc32_le(0, buf, n), t0, pc_lsb, pc_rx.nodes);
@@ -843,7 +937,7 @@ static void vc_data(const char *args) {
              esp_rom_crc32_le(0, cout, vc_cfg.n * crec), vc_cfg.every, vc_cfg.step);
     if (ok) (void)(send_bytes(h, strlen(h)) && send_bytes(out, nl * rec) && send_bytes(cout, vc_cfg.n * crec));
     vf_last = vs; vf_have = true; vc_last = vc_cfg; vc_last.out = NULL; vc_have = true; vf_last.vc = &vc_last;
-    free(tab); free(out); free(cout); free(bins); free(runs);
+    free(tab); free(out); free(cout); free(bins); free(runs); free(vs.spfx); vs.spfx = NULL;
 }
 
 /* STRSRC 1: R1 * R2 = 2.5e6 / out (R2 2, 4, 8 or 5; R1 2..128: the CIC sees 2.5 MS/s) -> e.g. 250k, 125k, 100k, 50k,
@@ -877,6 +971,15 @@ static bool parlio_command(char *line) {
                  v->n, v->errs, v->short_out, v->late, v->n ? (double)v->wait_us / v->n : 0.0, v->n ? (double)v->cpu_cyc / ((double)v->n * PE_BLK) : 0.0,
                  v->chk, v->chk_bad, v->chk_first & 0xffffu, (v->chk_first >> 16) & 0x7fffu, v->chk_first >> 31);
         reply(h);
+        for (unsigned i = 0; i < 3; i++) {
+            static const char *const nm[3] = {"block", "frame", "outside"};
+            snprintf(h, sizeof(h), "VFMCYC %s quarter_blocks %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " | %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 "+ max_blocks %.2f\n", nm[i],
+                     vfm_th[i][0], vfm_th[i][1], vfm_th[i][2], vfm_th[i][3], vfm_th[i][4], vfm_th[i][5], vfm_th[i][6], vfm_th[i][7], vfm_tmax[i] / (double)(PE_BLK * 6));
+            reply(h);
+        }
+        snprintf(h, sizeof(h), "VFMLAG half_blocks %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 "+ fmin %u\n",
+                 vfm_lagh[0], vfm_lagh[1], vfm_lagh[2], vfm_lagh[3], vfm_lagh[4], vfm_lagh[5], vfm_lagh[6], vfm_lagh[7], (unsigned)vfm_fmin);
+        reply(h);
         /* shadow: bins compared, |diff| > 128 (2*pi), 16 < |diff| <= 128, mean diff in kHz (1 unit per 0.2 us = 19.53 kHz) */
         snprintf(h, sizeof(h), "VBSHADOW blocks %" PRIu32 " bins %" PRIu32 " wrap %" PRIu32 " big %" PRIu32 " bias_khz %.1f\n", v->sh_n, v->sh_bins, v->sh_wrap, v->sh_big,
                  v->sh_bins ? (double)v->sh_sum / v->sh_bins * 19.53125 : 0.0);
@@ -885,6 +988,14 @@ static bool parlio_command(char *line) {
 #else
     if (sscanf(line, "VFMSRC %u %c", &n, &extra) == 1 && n <= 1) { vfm_src = n; reply("OK\n"); return true; }
 #endif
+    if (sscanf(line, "VFMZ %u %c", &n, &extra) == 1 && n <= 1) { vfz_mode = n; reply("OK\n"); return true; }
+    if (!strcmp(line, "VFMZ?")) {   /* mode | last run: compressed lines, bytes per record, mean q, retries */
+        char h[128]; const vf_t *v = &vf_last;
+        if (vf_have && v->z_lines) snprintf(h, sizeof(h), "VFMZ %u lines %" PRIu32 " bytes_per_line %.1f q_mean %.2f retry %" PRIu32 " table_clears %" PRIu32 "\n", vfz_mode, v->z_lines,
+                                            (double)v->z_bytes / v->z_lines, (double)v->z_qsum / v->z_lines, v->z_retry, v->z_tclr);
+        else snprintf(h, sizeof(h), "VFMZ %u\n", vfz_mode);
+        reply(h); return true;
+    }
     if (sscanf(line, "STRSRC %u %c", &n, &extra) == 1 && n <= 1) { st_src = n; reply("OK\n"); return true; }
     if (!strcmp(line, "STRSRC?")) { reply(st_src ? "STRSRC 1 PARLIO\n" : "STRSRC 0 DUMP\n"); return true; }
     if (!strcmp(line, "VFMSRC?")) { reply(vfm_src == 3 ? "VFMSRC 3 PARLIO+BITSCRAMBLER pipeline, CPU discriminator\n" : vfm_src == 2 ? "VFMSRC 2 PARLIO+BITSCRAMBLER\n" : vfm_src ? "VFMSRC 1 PARLIO\n" : "VFMSRC 0 DUMP\n"); return true; }

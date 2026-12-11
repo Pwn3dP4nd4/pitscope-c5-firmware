@@ -9,13 +9,14 @@ python tools/bs_session.py /dev/ttyACM0 <carrier_MHz> <out_dir> [--gain auto|N] 
   1. LO = carrier - 2 MHz, gain: the largest of 50..0 whose PLEVEL peak stays below 300 (10-bit), or --gain
   2. raw PARLIO snapshots (PCAP 65532, window from PLEVEL) -> out_dir/pcap_NN.u8  (demod_host vfmp / vfmb / bscmp)
   3. BSDISC for the step windows k = 0, 4, 6, 8 (device check + bins against the CPU discriminator)
-  4. VFM for each src:k of --runs (1 = CPU, 2 = BitScrambler, 3 = BitScrambler pipeline with the CPU discriminator)
+  4. VFM for each src:k[:z] of --runs (z 1 = compressed records, VFMZ) (1 = CPU, 2 = BitScrambler, 3 = BitScrambler pipeline with the CPU discriminator)
      and each --px: statistics (VBSTAT/VBSHADOW: live BitScrambler bins against vf_disc_p8) and one picture
      of the last field of each run -> out_dir/vfm_<src>_k<k>_px<px>.pgm (no dependencies)
   Everything the device answered goes to out_dir/session.log.
 """
 import argparse, os, re, sys, time
 import serial
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 class Dev:
@@ -54,11 +55,29 @@ class Dev:
         return data, buf.decode().strip()
 
 
+FRAME_BAD = [0, 0]   # VFZ frames checked, with a wrong sum (frame_sum)
+
+
 def vfl_records(buf):
-    """(px, list of (line, flags, fieldcnt, pixels)) from the VFL frames of a VFM run."""
+    """(px, list of (line, flags, fieldcnt, pixels)) from the VFL or VFZ (compressed, VFMZ) frames of a VFM run."""
     out, px, pos = [], 0, 0
     while True:
-        i = buf.find(b"VFL ", pos)
+        i, iz = buf.find(b"VFL ", pos), buf.find(b"VFZ ", pos)
+        if iz >= 0 and (i < 0 or iz < i):
+            j = buf.find(b"\n", iz)
+            if j < 0: break
+            f = buf[iz:j].split()
+            try: n, px, nb = int(f[3]), int(f[4]), int(f[10])
+            except (IndexError, ValueError): pos = iz + 4; continue
+            if j + 1 + nb > len(buf): break
+            from vfz import decode_records, frame_sum
+            FRAME_BAD[0] += 1
+            try:
+                if frame_sum(buf[j + 1:j + 1 + nb]) != int(f[6], 16): FRAME_BAD[1] += 1; pos = j + 1 + nb; continue
+            except ValueError: pass
+            try: out += [(l, fl, fc, p) for l, fl, fc, _t, p in decode_records(buf[j + 1:j + 1 + nb], n, px)]
+            except ValueError: pass
+            pos = j + 1 + nb; continue
         if i < 0: break
         j = buf.find(b"\n", i)
         if j < 0: break
@@ -97,6 +116,7 @@ def main():
     ap.add_argument("port"); ap.add_argument("carrier", type=float); ap.add_argument("out")
     ap.add_argument("--gain", default="auto"); ap.add_argument("--seconds", type=float, default=6); ap.add_argument("--snaps", type=int, default=12)
     ap.add_argument("--disc", default="0,4,6,8"); ap.add_argument("--px", default="128"); ap.add_argument("--runs", default="1:0,2:0")
+    ap.add_argument("--kbps", type=int, default=800)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     lf = open(os.path.join(a.out, "session.log"), "a")
@@ -123,19 +143,21 @@ def main():
     d.ask("PLSB AUTO")
     say(f"{a.snaps} snapshots saved")
     for k in [int(v) for v in a.disc.split(",") if v]: say(d.ask(f"BSDISC {k}", end="BSDISC", timeout=8))
-    runs = [tuple(int(t) for t in r.split(":")) for r in a.runs.split(",") if r]
+    runs = [tuple(int(t) for t in r.split(":")) + (0,) for r in a.runs.split(",") if r]   # src:k[:z]
     for px in [int(v) for v in a.px.split(",") if v]:
-        for src, k in runs:
-            d.ask(f"VFMSRC {src}"); d.ask(f"VBSK {k}")
-            buf = d.raw(f"VFM 2 2 {px} 0 0 1 800", a.seconds)
-            open(os.path.join(a.out, f"vfm_{src}_k{k}_px{px}.bin"), "wb").write(buf)
+        for src, k, z, *_ in runs:
+            d.ask(f"VFMSRC {src}"); d.ask(f"VBSK {k}"); d.ask(f"VFMZ {z}")
+            buf = d.raw(f"VFM 2 2 {px} 0 0 1 {a.kbps}", a.seconds)
+            tag = f"vfm_{src}_k{k}{'_z' if z else ''}_px{px}"
+            open(os.path.join(a.out, tag + ".bin"), "wb").write(buf)
             end = re.search(rb"END VFM[^\n]*", buf); ok = re.search(rb"OK VFM[^\n]*", buf)
+            FRAME_BAD[0] = FRAME_BAD[1] = 0
             pxr, recs = vfl_records(buf)
-            nrow = write_pgm(os.path.join(a.out, f"vfm_{src}_k{k}_px{px}.pgm"), pxr or px, recs[-2000:]) if recs else 0
-            say(f"src {src} k {k} px {px}: {len(recs)} lines ({len(recs) / a.seconds:.0f}/s), picture rows {nrow} | "
-                f"{(end.group(0).decode() if end else 'no END')}")
-            for q in ("PSTAT?", "DSTAT?") + (("VBSTAT?",) if src >= 2 else ()): say(d.ask(q))
-    d.ask("VFMSRC 1"); d.ask("VBSK 0")
+            nrow = write_pgm(os.path.join(a.out, tag + ".pgm"), pxr or px, recs[-2000:]) if recs else 0
+            say(f"src {src} k {k} z {z} px {px}: {len(recs)} lines ({len(recs) / a.seconds:.0f}/s), {len(buf) / a.seconds / 1000:.0f} kB/s, "
+                f"picture rows {nrow}{f', VFZ frames {FRAME_BAD[0]} bad sum {FRAME_BAD[1]}' if z else ''} | {(end.group(0).decode() if end else 'no END')}")
+            for q in ("PSTAT?", "DSTAT?") + (("VBSTAT?",) if src >= 2 else ()) + (("VFMZ?",) if z else ()): say(d.ask(q))
+    d.ask("VFMSRC 1"); d.ask("VBSK 0"); d.ask("VFMZ 0")
     say("done")
 
 

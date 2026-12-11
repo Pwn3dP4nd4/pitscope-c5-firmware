@@ -69,19 +69,22 @@ int main(int argc, char **argv) {
         printf("BSCMP k %d bins %u rms_cpu %.2f rms_diff %.2f max %u wraps %u\n", k, n, n ? sqrt(sc / n) : 0, n ? sqrt(sd / n) : 0, maxd, wraps);
         return 0;
     }
-    if (!strcmp(mode, "vfmp") || !strcmp(mode, "vfmb")) {   /* PARLIO bytes (40 MS/s, low nibble I, high nibble Q): vf_block_p8 */
-        const int bsm = mode[3] == 'b';
+    if (!strcmp(mode, "vfmp") || !strcmp(mode, "vfmb") || !strcmp(mode, "vfzp") || !strcmp(mode, "vfzb")) {   /* PARLIO bytes (40 MS/s, low nibble I, high nibble Q): vf_block_p8; vfz*: VFMZ records */
+        const int bsm = mode[3] == 'b', zm = mode[2] == 'z';
         const uint8_t *x = (const uint8_t *)w; size_t nx = nw * 4;
         vf_t s; memset(&s, 0, sizeof(s));
         s.fin = 20000000; s.D = atoi(argv[7]); s.px = atoi(argv[8]); s.std_force = atoi(argv[9]); s.pol_force = atoi(argv[10]);
         s.sel = atoi(argv[11]); s.rate_Bps = atoi(argv[12]); s.src = 1;
         if (!vf_init(&s)) { fprintf(stderr, "bad vfm config\n"); return 2; }
-        s.tab = vf_ptab; s.bins = malloc(sizeof(int16_t) * (VFP_KEEP + words / 8 + 4)); s.maxruns = 1024; s.runs = malloc(sizeof(vf_run_t) * s.maxruns);
+        s.tab = vf_ptab; s.bins = malloc(sizeof(int16_t) * (VFP_KEEP + words / 8 + 4)); s.maxruns = 1024; s.runs = malloc(sizeof(vf_run_t) * s.maxruns); if (!getenv("VF_SLICE_REF")) { s.spfx = malloc(VF_SPFX * 4); s.spfxn = VF_SPFX; }
         unsigned maxl = (VFP_KEEP + words / 8) / 300 + 4; uint8_t *out = malloc(maxl * (VF_REC + s.px));
         static vc_t vc; FILE *fc = NULL; unsigned crec = 0;
         int8_t *bsd = NULL;
         if (bsm) { if (argc < 14) { fprintf(stderr, "vfmb: k missing\n"); return 2; } s.bsk = atoi(argv[13]); bsd = malloc(words / 4); }
-        if (!bsm && argc > 16 && atoi(argv[13]) > 0) {
+        uint64_t z_se = 0, z_n = 0; uint32_t z_bad = 0, z_rec = 0;
+        FILE *fzd = NULL;   /* VFZ_DEC=<file>: the decoded pixels of every record (checks other decoders) */
+        if (zm) { s.z = 1; s.zbuf = calloc(1, 260); s.zscr = malloc(4 * 256 + 8); s.ztab = malloc(VFZ_TAB * 4); memset(s.ztag, 0xff, sizeof(s.ztag)); s.zrec = malloc(maxl * 2 * s.px); s.zg = 4 << 8; s.zest = (int32_t)(VFZ_REC + s.px / 2); if (getenv("VFZ_DEC")) fzd = fopen(getenv("VFZ_DEC"), "wb"); }
+        if (!bsm && !zm && argc > 16 && atoi(argv[13]) > 0) {
             memset(&vc, 0, sizeof(vc)); vc.nseg = atoi(argv[13]); vc.every = atoi(argv[14]); vc.step = atoi(argv[15]);
             if (!vc_init(&vc)) { fprintf(stderr, "bad colour config\n"); return 2; }
             crec = VC_REC + 2 * vc.nseg; vc.max = maxl; vc.out = malloc(maxl * crec); s.vc = &vc;
@@ -93,12 +96,27 @@ int main(int argc, char **argv) {
             if (s.vc) vc.n = 0;
             if (bsm) { BS_STEPS(x + pos, words, s.bsk, bsd); s.bsd = bsd; }
             unsigned nl = vf_block_p8(&s, x + pos, words, g, t16, out, maxl);
-            for (unsigned j = 0; j < nl; j++) { fwrite(&blk, 4, 1, fo); fwrite(out + j * (VF_REC + s.px), 1, VF_REC + s.px, fo); }
+            if (zm) {   /* every record decoded by vfz_dec must equal the encoder's decoded pixels; error against the input */
+                const uint8_t *r = out; uint8_t dec[256];
+                for (unsigned j = 0; j < nl; j++) {
+                    unsigned len = r[6];
+                    if (vfz_dec(r + VFZ_REC, len, s.px, dec) || memcmp(dec, s.zrec + j * 2 * s.px + s.px, s.px)) z_bad++;
+                    for (unsigned i = 0; i < s.px; i++) { int d = (int)dec[i] - s.zrec[j * 2 * s.px + i]; z_se += (uint64_t)(d * d); }
+                    z_n += s.px; z_rec++;
+                    if (fzd) fwrite(dec, 1, s.px, fzd);
+                    r += VFZ_REC + len;
+                }
+                if ((unsigned)(r - out) != s.obytes) z_bad++;
+                fwrite(out, 1, s.obytes, fo);
+            } else for (unsigned j = 0; j < nl; j++) { fwrite(&blk, 4, 1, fo); fwrite(out + j * (VF_REC + s.px), 1, VF_REC + s.px, fo); }
             if (fc) for (unsigned j = 0; j < vc.n; j++) { fwrite(&blk, 4, 1, fc); fwrite(vc.out + j * crec, 1, crec, fc); }
             pos += words + gap; g = gap; blk++;
         }
         printf("VFM blocks %u lines %u sync %u fly %u out %u drop_rate %u drop_cut %u vbi %u vsyncs %u relocks %u acq %u pol %d std %d qs %u tip16 %d blank16 %d T16 %d\n",
                s.blocks, s.lines, s.l_sync, s.l_fly, s.l_out, s.l_drop_rate, s.l_drop_cut, s.l_vbi, s.vsyncs, s.relocks, s.acq, s.pol, s.std, s.qs, s.tip16, s.blank16, s.T16);
+        if (fzd) fclose(fzd);
+        if (zm) printf("VFZ records %u bad %u bytes_per_line %.2f q_mean %.2f retry %u psnr_db %.2f\n", z_rec, z_bad, s.z_lines ? (double)s.z_bytes / s.z_lines : 0.0,
+                       s.z_lines ? (double)s.z_qsum / s.z_lines : 0.0, s.z_retry, z_n && z_se ? 10.0 * log10(65025.0 * (double)z_n / (double)z_se) : 99.0);
         if (fc) {
             printf("VFC lines %u ref2 %u weak %u drop_rate %u drop_full %u drop_cut %u pre %u P %u G %u segb %u sgr %u cyc %llu\n", vc.lines, vc.ref2, vc.weak,
                    vc.drop_rate, vc.drop_full, vc.drop_cut, vc.pre, vc.P, vc.G, vc.segb, vc.sgr, (unsigned long long)s.cyc_color);
@@ -109,7 +127,7 @@ int main(int argc, char **argv) {
         s.fin = fin; s.D = atoi(argv[7]); s.px = atoi(argv[8]); s.std_force = atoi(argv[9]); s.pol_force = atoi(argv[10]);
         s.sel = atoi(argv[11]); s.rate_Bps = atoi(argv[12]);
         if (!vf_init(&s)) { fprintf(stderr, "bad vfm config\n"); return 2; }
-        s.tab = vf_atan_tab; s.bins = malloc(sizeof(int16_t) * (words / s.B + 4)); s.maxruns = 1024; s.runs = malloc(sizeof(vf_run_t) * s.maxruns);
+        s.tab = vf_atan_tab; s.bins = malloc(sizeof(int16_t) * (words / s.B + 4)); s.maxruns = 1024; s.runs = malloc(sizeof(vf_run_t) * s.maxruns); if (!getenv("VF_SLICE_REF")) { s.spfx = malloc(VF_SPFX * 4); s.spfxn = VF_SPFX; }
         unsigned maxl = words / (s.B * 300) + 4; uint8_t *out = malloc(maxl * (VF_REC + s.px));
         uint32_t blk = 0; size_t pos = 0; unsigned g = 0;
         while (pos + words <= nw) {

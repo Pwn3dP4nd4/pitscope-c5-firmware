@@ -12,6 +12,7 @@
 #define VFP_ATTR IRAM_ATTR
 #include "demod_dsp.h"
 static vf_t vf_last; static gf_t gf_last;            /* DSTAT? */
+static uint32_t vfm_rate0, vfm_rate_min;             /* PARLIO VFM: the requested rate and the lowest effective one (USB) */
 /* VFM colour (VFMCOLOR): the request of the last VFM line (nseg 0 = off) and the statistics of the last run */
 static vc_t vc_cfg; static vc_t vc_last; static bool vc_have;
 /* test-vector buffers (DMLOAD/DMVFM/DMGF); released before any engine run needs the heap */
@@ -23,12 +24,20 @@ static void *dm_fast_alloc(size_t n) {
     return p ? p : heap_caps_malloc(n, MALLOC_CAP_8BIT);
 }
 static uint8_t *dm_tab; static unsigned dm_pol = 1;  /* DMPOL: bit0 table copy in SRAM (= vfm_run layout), bit1 bins in LP SRAM (layout experiments) */
-static void dm_release(void) { free(dm_up); free(dm_bins); free(dm_runs); free(dm_tab); dm_up = NULL; dm_bins = NULL; dm_runs = NULL; dm_tab = NULL; dm_vs.fin = 0; dm_gs.fin = 0; }
+/* DMP8 replay state (heap; released with the test-vector buffer) */
+typedef struct { vf_t s; int8_t *bsd; uint8_t *out, *zm; uint32_t pos; } dm_p8_t;
+static dm_p8_t *dm_p8;
+static void dm_p8_free(void) {
+    if (!dm_p8) return;
+    free((void *)dm_p8->s.tab); free(dm_p8->s.bins); free(dm_p8->s.runs); free(dm_p8->s.spfx); free(dm_p8->bsd); free(dm_p8->out); free(dm_p8->zm);
+    free(dm_p8); dm_p8 = NULL;
+}
+static void dm_release(void) { dm_p8_free(); free(dm_up); free(dm_bins); free(dm_runs); free(dm_tab); free(dm_vs.spfx); dm_vs.spfx = NULL; dm_up = NULL; dm_bins = NULL; dm_runs = NULL; dm_tab = NULL; dm_vs.fin = 0; dm_gs.fin = 0; }
 static bool vf_have, gf_have;
 /* The 32 KB test-vector buffer only lives across DMLOAD / DMVFM / DMGF sequences:
  * called for every command before any handler can need the heap. */
 static void dm_release_unless_vector(const char *line) {
-    if (dm_up && strncmp(line, "DMLOAD ", 7) && strncmp(line, "DMVFM ", 6) && strncmp(line, "DMGF ", 5)) dm_release();
+    if ((dm_up || dm_p8) && strncmp(line, "DMLOAD ", 7) && strncmp(line, "DMVFM ", 6) && strncmp(line, "DMGF ", 5) && strncmp(line, "DMP8 ", 5)) dm_release();
 }
 
 static int32_t vf_khz(const vf_t *s, int32_t z16) {   /* z level (Q4) -> host-orientation kHz */
@@ -38,6 +47,7 @@ static unsigned vf_state(const vf_t *s) { return (s->locked ? 1u : 0) | (s->vloc
 /* VFM: continuous FM-video line stream.  Frames "VFL seq t_us nlines px gap crc tip_khz blank_khz st"
  * + nlines x (8-byte record header + px luminance bytes), see docs/espsoup-c5.md. */
 static bool vfm_run(unsigned div, vf_t *s) {
+    vfm_rate0 = 0;   /* (the USB rate adaptation is PARLIO-only) */
     s->fin = hw_rates[div];
     if (!vf_init(s)) { reply("ERR vfm_args\n"); return false; }
     if (vc_cfg.nseg) { reply("ERR vfm_color_needs_parlio\n"); return false; }   /* colour only on the PARLIO source (VFMSRC 1) */
@@ -61,7 +71,8 @@ static bool vfm_run(unsigned div, vf_t *s) {
     if (!cbuf) { char e[64]; snprintf(e, sizeof(e), "ERR vfm_memory %u\n", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)); reply(e); return false; }
     memcpy(tab, vf_atan_tab, 4096);
     vf_bins_lp = (uintptr_t)bins >= 0x50000000u || (uintptr_t)tab >= 0x50000000u;   /* LP SRAM (slow) */
-    s->tab = tab; s->bins = bins; s->runs = runs; s->maxruns = 384;
+    uint32_t *spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT);   /* fast slicer (NULL: reference slicer) */
+    s->tab = tab; s->bins = bins; s->runs = runs; s->maxruns = 384; s->spfx = spfx; s->spfxn = spfx ? VF_SPFX : 0;
     char h[160];
     snprintf(h, sizeof(h), "OK VFM %u %u %u %u %u %u %u %u\n", s->fin, s->D, s->px, s->std_force, s->pol_force, s->sel, s->rate_Bps, words);
     reply(h);
@@ -101,7 +112,7 @@ static bool vfm_run(unsigned div, vf_t *s) {
              s->lines, s->l_out, s->l_drop_rate, why);
     burst_serial_drain_stop();
     reply(h);
-    free(cbuf); free(tab); free(bins); free(runs); free(out);
+    free(cbuf); free(tab); free(bins); free(runs); free(out); free(spfx); s->spfx = NULL;
     return true;
 }
 
@@ -219,6 +230,8 @@ static void dm_stat(void) {
                       " cps_disc %.2f cps_sync %.2f cps_slice %.2f",
                       s->blocks, s->lines, s->l_sync, s->l_fly, s->l_out, s->l_drop_rate, s->l_drop_cut, s->l_vbi, s->vsyncs, s->relocks, s->acq, -s->pol, s->std, s->qs,
                       vf_khz(s, s->tip16), vf_khz(s, s->blank16), (int32_t)((int64_t)s->T16 * 200 / 65536), (int)vf_bins_lp, s->cyc_disc / ns, s->cyc_sync / ns, s->cyc_slice / ns);
+        o += snprintf(h + o, sizeof(h) - o, " drop_cpu %" PRIu32, s->l_drop_cpu);
+        if (vfm_rate0) o += snprintf(h + o, sizeof(h) - o, " rate_kBps %" PRIu32 " %" PRIu32 " %" PRIu32, vfm_rate0 / 1000, vfm_rate_min / 1000, (uint32_t)s->rate_Bps / 1000);
         if (vc_have && s->vc) {
             const vc_t *c = &vc_last;
             o += snprintf(h + o, sizeof(h) - o, " color lines %" PRIu32 " ref2 %" PRIu32 " weak %" PRIu32 " drop_rate %" PRIu32 " drop_full %" PRIu32 " drop_cut %" PRIu32
@@ -267,6 +280,7 @@ static bool demod_command(const char *line) {
         uint8_t *out = heap_caps_malloc(maxl * (VF_REC + vs.px), MALLOC_CAP_8BIT);
         if (!bins || !runs || !out) { free(bins); free(runs); free(out); reply("ERR mem\n"); return true; }
         vs.tab = vf_atan_tab; vs.bins = bins; vs.runs = runs; vs.maxruns = 384;
+        vs.spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT); vs.spfxn = vs.spfx ? VF_SPFX : 0;
         prepare_rx(); uint32_t el;
         const char *err = fast_capture(n, div, &el);
         if (!err) {
@@ -278,7 +292,7 @@ static bool demod_command(const char *line) {
                 (void)(send_bytes(h, strlen(h)) && send_bytes(out, bytes));
             }
         } else reply(err);
-        free(bins); free(runs); free(out); return true;
+        free(bins); free(runs); free(out); free(vs.spfx); vs.spfx = NULL; return true;
     }
     /* GFDATA <rate_idx> <n> <GFSK args>: snapshot + "GFX npk bytes crc" + records
      * [u32 pos][u16 n][u8 flags][u8 errs][i16 rssi10][i32 cfo][i32 dev] + n bytes */
@@ -332,6 +346,7 @@ static bool demod_command(const char *line) {
         unsigned div, rst; uint32_t gap; int64_t t0; int nn = 0;
         if (!dm_up || sscanf(line + 6, "%u %u %" SCNu32 " %" SCNd64 " %u%n", &div, &n, &gap, &t0, &rst, &nn) != 5 || (div != 2 && div != 3) || n > 8192 || n < 512) { reply("ERR dmvfm_args\n"); return true; }
         if (rst) {
+            free(dm_vs.spfx); dm_vs.spfx = NULL;   /* (vf_parse clears dm_vs) */
             if (!vf_parse(line + 6 + nn, &dm_vs)) { reply("ERR dmvfm_args\n"); return true; }
             dm_vs.fin = hw_rates[div];
             if (!vf_init(&dm_vs)) { reply("ERR dmvfm_args\n"); return true; }
@@ -341,6 +356,7 @@ static bool demod_command(const char *line) {
             dm_bins = (dm_pol & 2) ? heap_caps_malloc((8192 / dm_vs.B + 4) * 2, MALLOC_CAP_RTCRAM) : dm_fast_alloc((8192 / dm_vs.B + 4) * 2);
             vf_bins_lp = (uintptr_t)dm_bins >= 0x50000000u; dm_runs = heap_caps_malloc(384 * sizeof(vf_run_t), MALLOC_CAP_8BIT);
             dm_vs.tab = dm_tab ? dm_tab : vf_atan_tab; dm_vs.bins = dm_bins; dm_vs.runs = dm_runs; dm_vs.maxruns = 384;
+            dm_vs.spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT); dm_vs.spfxn = dm_vs.spfx ? VF_SPFX : 0;
         }
         if (!dm_bins || !dm_runs || !dm_vs.fin) { reply("ERR dmvfm_state\n"); return true; }
         unsigned maxl = n / (dm_vs.B * 300) + 2; uint8_t *out = dm_fast_alloc(maxl * (VF_REC + dm_vs.px));
@@ -352,6 +368,58 @@ static bool demod_command(const char *line) {
         char h[128]; snprintf(h, sizeof(h), "DMV %u %u %08" PRIx32 " %" PRIu32 " %d %u\n", nl, dm_vs.px, esp_rom_crc32_le(0, out, bytes), cy, dm_vs.locked, dm_vs.vlocked);
         (void)(send_bytes(h, strlen(h)) && send_bytes(out, bytes));
         free(out); return true;
+    }
+    /* DMP8 <rst> <nbytes> <k> <z> [VFM args after the rate index]: vf_block_p8 (the live VFMSRC 2 path) on the DMLOAD
+     * buffer as 8192-byte PARLIO blocks, the BitScrambler steps from the CPU model (vf_step5, not timed), state kept
+     * across calls (rst 1: new run).  Host: demod_host vfzb / vfmb with 8192-byte blocks gives the same bytes.
+     * Reply: DP8 nl bytes crc cyc_disc cyc_sync cyc_slice runin broad tipblank lines  + the output bytes. */
+    if (!strncmp(line, "DMP8 ", 5)) {
+        dm_p8_t *p8 = dm_p8;
+        unsigned rst, nby, z; int k, nn = 0;
+        if (!dm_up || sscanf(line + 5, "%u %u %d %u%n", &rst, &nby, &k, &z, &nn) != 4 || !nby || nby > 32768 || nby % 8192 || z > 1 || (!rst && !p8)) { reply("ERR dmp8_args\n"); return true; }
+        const unsigned maxl = (VFP_KEEP + 8192 / 8) / 300 + 4;
+        if (rst) {
+            dm_p8_free();
+            p8 = dm_p8 = heap_caps_calloc(1, sizeof(*p8), MALLOC_CAP_8BIT);
+            if (!p8) { reply("ERR mem\n"); return true; }
+            vf_t *s = &p8->s;
+            if (!vf_parse(line + 5 + nn, s)) { dm_p8_free(); reply("ERR dmp8_args\n"); return true; }
+            s->fin = 20000000; s->src = 1;
+            if (!vf_init(s)) { dm_p8_free(); reply("ERR dmp8_args\n"); return true; }
+            uint8_t *tab = dm_fast_alloc(256);
+            s->bins = dm_fast_alloc((VFP_KEEP + 8192 / 8 + 4) * sizeof(int16_t)); s->maxruns = 1024; s->runs = heap_caps_malloc(1024 * sizeof(vf_run_t), MALLOC_CAP_8BIT);
+            s->spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT); s->spfxn = VF_SPFX;
+            p8->bsd = heap_caps_malloc(8192 / 4, MALLOC_CAP_8BIT); p8->out = dm_fast_alloc(maxl * (VF_REC + 256));
+            if (z) p8->zm = heap_caps_calloc(1, VFZ_TAB * 4 + 4 * 256 + 8 + 260, MALLOC_CAP_8BIT);
+            if (tab) memcpy(tab, vf_ptab, 256);
+            s->tab = tab; s->bsk = k;
+            if (!tab || !s->bins || !s->runs || !s->spfx || !p8->bsd || !p8->out || (z && !p8->zm)) { dm_p8_free(); reply("ERR mem\n"); return true; }
+            if (z) {
+                s->z = 1; s->ztab = (int32_t *)p8->zm; memset(s->ztag, 0xff, sizeof(s->ztag)); s->zscr = p8->zm + VFZ_TAB * 4; s->zbuf = p8->zm + VFZ_TAB * 4 + 4 * 256 + 8;
+                s->zg = 4 << 8; s->zest = (int32_t)(VFZ_REC + s->px / 2);
+            }
+            memset(vf_prof, 0, sizeof(vf_prof));
+        }
+        vf_t *s = &p8->s; const uint8_t *x = (const uint8_t *)dm_up;
+        uint64_t d0 = s->cyc_disc, y0 = s->cyc_sync, l0 = s->cyc_slice;
+        unsigned nl = 0, bytes = 0; uint32_t crc = 0; bool ok = true;
+        char h[160];
+        for (unsigned b = 0; b < nby; b += 8192) {
+            unsigned qp = 0;
+            for (unsigned g = 0; g < 8192 / 4; g++) { unsigned q = vf_q5(vf_ptab[x[b + 4 * g + 3]]); p8->bsd[g] = (int8_t)vf_step5(q, qp, k); qp = q; }
+            s->bsd = p8->bsd;
+            unsigned n1 = vf_block_p8(s, x + b, 8192, 0, (int64_t)p8->pos * 2 / 5, p8->out, maxl);
+            unsigned ob = s->z ? s->obytes : n1 * (VF_REC + s->px);
+            nl += n1; bytes += ob; crc = esp_rom_crc32_le(crc, p8->out, ob); p8->pos += 8192;
+            snprintf(h, sizeof(h), "DP8B %u %u\n", n1, ob);
+            ok = ok && send_bytes(h, strlen(h)) && send_bytes(p8->out, ob);
+        }
+        snprintf(h, sizeof(h), "DP8 %u %u %08" PRIx32 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 "\n", nl, bytes, crc,
+                 s->cyc_disc - d0, s->cyc_sync - y0, s->cyc_slice - l0, vf_prof[0], vf_prof[1], vf_prof[2], vf_prof[4], vf_prof[3], vf_prof[5], vf_prof[6], vf_prof[7], vf_prof[8], vf_prof[9]);
+        if (ok) reply(h);
+        memset(vf_prof, 0, sizeof(vf_prof));
+        vf_last = *s; vf_have = true; vf_last.spfx = NULL;
+        return true;
     }
     if (!strncmp(line, "DMGF ", 5)) {
         unsigned div, rst; int nn = 0;

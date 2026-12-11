@@ -195,6 +195,7 @@ static bool acquire_iq(unsigned n,unsigned divider,unsigned *capture_us) {
 #endif
 #if defined(C5_BS_PROBE)
 #include "c5_bs_probe.h"
+#include "c5_vfz_bench.h"
 #endif
 #endif
 
@@ -317,6 +318,7 @@ static void handle_command(char *line) {
 #endif
 #if defined(C5_BS_PROBE)
     if(bs_probe_command(line))return;
+    if(vfz_bench_command(line))return;
 #endif
 #endif
     if (spectrum_command(line, frequency_mhz, spectrum_acquire)) return;
