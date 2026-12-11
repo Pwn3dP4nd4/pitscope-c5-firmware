@@ -1,3 +1,15 @@
+pitscope-c5 firmware
+====================
+
+pitscope-c5 firmware is the ESP32-C5 firmware of FPV-PitScope
+(https://github.com/Pwn3dP4nd4/FPV-PitScope). It is a fork of ESPsoup firmware
+(https://github.com/pit711/espsoup-firmware), itself a fork of ESP-SDR by
+ESPARGOS; the notice of ESPsoup follows unchanged. Licensed like ESPsoup, under
+the GNU General Public License version 3 (see below and LICENSE).
+
+  pitscope-c5 changes: Copyright (C) 2026 FPV-PitScope contributors (see the
+                       git history for the authors of each change)
+
 ESPsoup firmware
 ================
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 ESPsoup contributors / Peter Holzhauser
-"""Package an ESPsoup ESP32-C5 build as a flat release directory.
+"""Package a pitscope-c5 (ESPsoup-based) ESP32-C5 build as a flat release directory.
 
 Layout (the format the ESPsoup app's firmware bundler expects):
-  bootloader.bin, partition-table.bin, espsoup-firmware-<version>-esp32c5.bin,
+  bootloader.bin, partition-table.bin, pitscope-c5-firmware-<version>-esp32c5.bin,
   manifest.json (schema 1, one variant), flash_args, SHA256SUMS, README.md.
 
 The images and checksums come from tools/export_web_firmware.py, which also
@@ -24,16 +24,16 @@ from export_web_firmware import export
 
 ROOT = Path(__file__).resolve().parents[1]
 
-README = """# ESPsoup firmware {version} for the ESP32-C5
+README = """# pitscope-c5 firmware {version} for the ESP32-C5
 
-Receive-only ESP-SDR firmware for the ESP32-C5 with the ESPsoup extensions
+Receive-only ESP-SDR firmware for the ESP32-C5 (FPV-PitScope), based on ESPsoup, with its extensions
 (faster captures, BIGCAP, DDC, continuous capture, CSPEC/CPKT, tuning to
 5990 MHz, on-device FM-video and GFSK demodulators, gap-free PARLIO path).
 All ESP-SDR commands are unchanged; see docs/espsoup-c5.md in the source.
 
 * Chip: ESP32-C5, flash {flash_size} or larger. Native USB (Serial/JTAG)
   recommended; UART0 (TX GPIO11 / RX GPIO12, 2 Mbaud) works as well.
-* Identify: `INFO` -> `C5SDR 6 burst 16380`, `FWOPT?` -> `FWOPT {version} espsoup rx-only C5`.
+* Identify: `INFO` -> `C5SDR 6 burst 16380`, `FWOPT?` -> `FWOPT {version} pitscope-c5 rx-only C5`.
 * CAUTION: the PARLIO path (default source of `VFM`) drives GPIO 0 1 3 4 5 7 10 23
   as outputs while it runs. Do not use it on boards with anything connected to
   those pins (`VFMSRC 0` selects the dump engine).
@@ -82,7 +82,7 @@ def main():
         commit += ' (with uncommitted changes)'
     with tempfile.TemporaryDirectory() as tmp:
         manifest_path = export(a.build_dir, Path(tmp) / 'export', 'esp32c5',
-                               f'ESP32-C5 ESPsoup {a.version}', a.version, allow_larger_flash=True)
+                               f'ESP32-C5 pitscope-c5 {a.version}', a.version, allow_larger_flash=True)
         exported = json.loads(manifest_path.read_text())
         variant = exported['variants']['esp32c5']
         out = a.output
@@ -92,14 +92,14 @@ def main():
             data = (manifest_path.parent / 'esp32c5' / part['name']).read_bytes()
             base = part['name'].split('-', 1)[1]
             name = {'bootloader.bin': 'bootloader.bin', 'partition-table.bin': 'partition-table.bin'}.get(
-                base, f'espsoup-firmware-{a.version}-esp32c5.bin')
+                base, f'pitscope-c5-firmware-{a.version}-esp32c5.bin')
             (out / name).write_bytes(data)
             assert sha256(data) == part['sha256']
             parts.append(dict(name=name, offset=part['offset'], size=part['size'], sha256=part['sha256'], md5=part['md5']))
     date = variant.get('build_date') or datetime.date.today().isoformat()
-    manifest = dict(schema_version=1, name=f'ESPsoup firmware {a.version} (receive-only ESP-SDR for ESP32-C5, GPL-3.0)',
+    manifest = dict(schema_version=1, name=f'pitscope-c5 firmware {a.version} (ESPsoup-based, receive-only ESP-SDR for ESP32-C5, GPL-3.0)',
                     variants=dict(esp32c5=dict(
-                        label=f'ESP32-C5 ESPsoup {a.version}', chip='ESP32-C5', target='esp32c5', version=a.version,
+                        label=f'ESP32-C5 pitscope-c5 {a.version}', chip='ESP32-C5', target='esp32c5', version=a.version,
                         build_date=date, flash_size=variant['flash_size'], flash_size_policy='minimum',
                         flash_settings=variant['flash_settings'], source=dict(commit=commit, idf=a.idf), parts=parts)))
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', newline='\n')

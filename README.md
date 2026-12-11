@@ -1,3 +1,26 @@
+# pitscope-c5 firmware (ESP32-C5 firmware for FPV-PitScope)
+
+The ESP32-C5 firmware of [FPV-PitScope](https://github.com/Pwn3dP4nd4/FPV-PitScope): a fork of
+[ESPsoup firmware](https://github.com/pit711/espsoup-firmware) (itself a fork of ESPARGOS ESP-SDR) with
+further work on the on-chip analog FPV video (`VFM`). The protocol stays the ESPsoup / ESP-SDR one; new
+features are announced by new `CAPS` tokens, so FPV-PitScope also works with plain ESPsoup.
+
+Added here, on top of ESPsoup 0.7.1 (details and measurements in [docs/espsoup-c5.md](docs/espsoup-c5.md)):
+
+* Compressed video lines (`VFMZ`, `VFZ` frames): 14.4 k of ~14.5 k NTSC lines per second at 128 px against
+  5.2 k uncompressed (measured with `VFMSRC 2`; with the default CPU discriminator not measured yet).
+* CPU governor for `VFM`: an overloaded CPU drops whole lines evenly instead of input samples (sync kept).
+* Adaptive PARLIO window during `VFM` (`PWIN`): far fewer relocks in fades.
+* Cheaper colour, which only takes the CPU the luma leaves.
+* BitScrambler FM discriminator (`VFMSRC 2`), diagnostic builds only (`-DC5_BS_PROBE=ON`).
+
+Version: `FWOPT?` -> `FWOPT <version> pitscope-c5 rx-only C5`. Build, flash and license as below
+(`tools/espsoup_release.py` names the images `pitscope-c5-firmware-<version>-esp32c5.bin`); see [NOTICE](NOTICE).
+
+The ESPsoup front page follows.
+
+---
+
 # ESPsoup firmware (ESP-SDR fork for the ESP32-C5)
 
 This is **ESPsoup firmware**, a fork of [ESPARGOS ESP-SDR](https://github.com/ESPARGOS/esp-sdr)

@@ -26,7 +26,7 @@
 
 static bool opt_command(char *line) {
     dm_release_unless_vector(line);
-    if (!strcmp(line, "FWOPT?")) { reply("FWOPT " FWOPT_VERSION " espsoup rx-only C5\n"); return true; }
+    if (!strcmp(line, "FWOPT?")) { reply("FWOPT " FWOPT_VERSION " pitscope-c5 rx-only C5\n"); return true; }
     return engine_command(line) || dsp_command(line) || dccal_command(line) || parlio_command(line) ||
            cont_command(line) || demod_command(line);
 }
