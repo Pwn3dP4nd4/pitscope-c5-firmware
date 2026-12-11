@@ -23,8 +23,11 @@ jobs:
           submodules: recursive
       - name: Test artifact export
         run: python3 -m unittest discover -s tests
+      # pitscope-c5: only the ESP32-C5 profile (FPV-PitScope uses no other chip)
       - id: catalog
-        run: echo "matrix=$(python3 tools/build_firmware.py --matrix)" >> "$GITHUB_OUTPUT"
+        run: |
+          matrix=$(python3 tools/build_firmware.py --matrix | python3 -c 'import json,sys; m=json.load(sys.stdin); m["include"]=[p for p in m["include"] if p["id"]=="esp32c5"]; assert m["include"]; print(json.dumps(m,separators=(",",":")))')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: targets
@@ -82,24 +85,3 @@ jobs:
             build-${{ matrix.id }}/sdkconfig
           retention-days: 7
 
-  bundle:
-    needs: build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: firmware-*
-          path: downloaded-firmware
-          merge-multiple: false
-      - name: Collect firmware and combined manifest
-        run: python3 tools/collect_firmware.py --input downloaded-firmware --output firmware --catalog firmware-targets.json
-      - name: Upload complete firmware set
-        uses: actions/upload-artifact@v4
-        with:
-          name: esp-sdr-firmware
-          path: firmware/
-          if-no-files-found: error
-          retention-days: 90
