@@ -12,6 +12,12 @@
  *   demod_host vfmp in.u8 out.bin 0 bytes gap D px std pol sel rate_Bps [cseg every step col.bin]
  *                                                     PARLIO bytes at 40 MS/s (vf_block_p8), optional colour records
  *                                                     (VFMCOLOR: per record [u32 block][VC_REC + 2 * cseg]) to col.bin
+ *   demod_host vfmb in.u8 out.bin 0 bytes gap D px std pol sel rate_Bps k
+ *                                                     the same with the BitScrambler discriminator of VFMSRC 2
+ *                                                     (bs_vfdisc.bsasm modelled bit-exactly, step window k = VBSK)
+ *   demod_host bscmp in.u8 - 0 bytes 0 k              bins of vf_disc_bs (window k) against vf_disc_p8 per block:
+ *                                                     rms of the CPU bins, rms / max of the difference, bins off by
+ *                                                     more than half a cycle (wraps), as BSDISC on the device
  *
  * VFM output: per line [u32 block][VF_REC + px record].
  * GFSK output: per packet [u32 block][u32 pos][u16 n][u8 flags][u8 errs][i16 rssi10][i32 cfo][i32 dev] + n bytes.
@@ -23,6 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <math.h>
 #include "demod_dsp.h"
 
 static uint32_t *load(const char *fn, size_t *n) {
@@ -40,7 +47,30 @@ int main(int argc, char **argv) {
     int single = mode[strlen(mode) - 1] == '1';
     if (single) { words = (unsigned)nw; gap = 0; }
     clock_t t0 = clock();
-    if (!strcmp(mode, "vfmp")) {          /* PARLIO bytes (40 MS/s, low nibble I, high nibble Q): vf_block_p8 */
+    /* bs_vfdisc.bsasm model: one int8 step per 4 bytes (phase point 4g + 3), the program starts with p_prev = 0 */
+    #define BS_STEPS(x, nbytes, k, d) do { unsigned qp_ = 0; for (unsigned g_ = 0; g_ < (nbytes) / 4; g_++) { \
+        unsigned q_ = vf_q5(vf_ptab[(x)[4 * g_ + 3]]); (d)[g_] = (int8_t)vf_step5(q_, qp_, (k)); qp_ = q_; } } while (0)
+    if (!strcmp(mode, "bscmp")) {
+        const uint8_t *x = (const uint8_t *)w; size_t nx = nw * 4; int k = atoi(argv[7]);
+        int16_t *va = malloc(words / 8 * 2), *vb = malloc(words / 8 * 2); int8_t *d = malloc(words / 4);
+        double sc = 0, sd = 0; unsigned n = 0, maxd = 0, wraps = 0, pa = 0, pb = 0;
+        for (size_t pos = 0; pos + words <= nx; pos += words) {
+            if (!pos) { pa = vf_ptab[x[3]]; pb = vf_q5(pa); }
+            BS_STEPS(x + pos, words, k, d);
+            vf_disc_p8(x + pos, words / 8, vf_ptab, &pa, va);
+            vf_disc_bs(x + pos, d, words / 8, vf_ptab, &pb, k, vb);
+            for (unsigned b = 0; b < words / 8; b++) {
+                int df = va[b] - vb[b]; unsigned ad = df < 0 ? -df : df;
+                if (ad > maxd) maxd = ad;
+                if (ad > 128) wraps++;
+                sc += (double)va[b] * va[b]; sd += (double)df * df; n++;
+            }
+        }
+        printf("BSCMP k %d bins %u rms_cpu %.2f rms_diff %.2f max %u wraps %u\n", k, n, n ? sqrt(sc / n) : 0, n ? sqrt(sd / n) : 0, maxd, wraps);
+        return 0;
+    }
+    if (!strcmp(mode, "vfmp") || !strcmp(mode, "vfmb")) {   /* PARLIO bytes (40 MS/s, low nibble I, high nibble Q): vf_block_p8 */
+        const int bsm = mode[3] == 'b';
         const uint8_t *x = (const uint8_t *)w; size_t nx = nw * 4;
         vf_t s; memset(&s, 0, sizeof(s));
         s.fin = 20000000; s.D = atoi(argv[7]); s.px = atoi(argv[8]); s.std_force = atoi(argv[9]); s.pol_force = atoi(argv[10]);
@@ -49,7 +79,9 @@ int main(int argc, char **argv) {
         s.tab = vf_ptab; s.bins = malloc(sizeof(int16_t) * (VFP_KEEP + words / 8 + 4)); s.maxruns = 1024; s.runs = malloc(sizeof(vf_run_t) * s.maxruns);
         unsigned maxl = (VFP_KEEP + words / 8) / 300 + 4; uint8_t *out = malloc(maxl * (VF_REC + s.px));
         static vc_t vc; FILE *fc = NULL; unsigned crec = 0;
-        if (argc > 16 && atoi(argv[13]) > 0) {
+        int8_t *bsd = NULL;
+        if (bsm) { if (argc < 14) { fprintf(stderr, "vfmb: k missing\n"); return 2; } s.bsk = atoi(argv[13]); bsd = malloc(words / 4); }
+        if (!bsm && argc > 16 && atoi(argv[13]) > 0) {
             memset(&vc, 0, sizeof(vc)); vc.nseg = atoi(argv[13]); vc.every = atoi(argv[14]); vc.step = atoi(argv[15]);
             if (!vc_init(&vc)) { fprintf(stderr, "bad colour config\n"); return 2; }
             crec = VC_REC + 2 * vc.nseg; vc.max = maxl; vc.out = malloc(maxl * crec); s.vc = &vc;
@@ -59,6 +91,7 @@ int main(int argc, char **argv) {
         while (pos + words <= nx) {
             int64_t t16 = (int64_t)pos * 2 / 5;                 /* 40 MS/s: 2/5 of 1/16 us per byte */
             if (s.vc) vc.n = 0;
+            if (bsm) { BS_STEPS(x + pos, words, s.bsk, bsd); s.bsd = bsd; }
             unsigned nl = vf_block_p8(&s, x + pos, words, g, t16, out, maxl);
             for (unsigned j = 0; j < nl; j++) { fwrite(&blk, 4, 1, fo); fwrite(out + j * (VF_REC + s.px), 1, VF_REC + s.px, fo); }
             if (fc) for (unsigned j = 0; j < vc.n; j++) { fwrite(&blk, 4, 1, fc); fwrite(vc.out + j * crec, 1, crec, fc); }

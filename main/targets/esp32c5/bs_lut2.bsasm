@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ESPsoup contributors
+#
+# BSBENCH (C5_BS_PROBE builds only): cost model of a table-driven FM demodulator
+# (two dependent LUT lookups per input byte, like a phase tracker), NOT a demodulator.
+# LUT 1024 x 16 bit, loaded at run time (bs_bench.h):
+#   [768 + byte]          -> token (L0..L3)          "observation" of the 4+4-bit I/Q byte
+#   [state * 16 + token]  -> DAC code L0..L5, next state L6..L11 (state 0..47)
+# The LUT address is O16..O25 of the previous cycle's output (measured with BSLUT on the C5; the ESP-IDF
+# documentation says "the most significant N bits", which did not match).
+# Two cycles per byte, one output byte per input byte (out[k+1] belongs to in[k]).
+
+cfg prefetch true
+cfg eof_on upstream
+cfg trailing_bytes 8
+cfg lut_width_bits 16
+
+loop:
+	# LUT now holds [state*16 + token] of the previous byte: emit its DAC code,
+	# keep its next state in O8..O13, address the token entry of the current byte.
+	set 0..5 L0..L5,
+	set 6..7 L,
+	set 8..13 L6..L11,
+	set 16..23 0..7,
+	set 24..25 H,
+	write 8,
+	read 8
+
+	# LUT now holds the token: address [state*16 + token].
+	set 16..19 L0..L3,
+	set 20..25 O8..O13,
+	jmp loop

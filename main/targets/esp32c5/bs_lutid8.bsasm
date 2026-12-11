@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ESPsoup contributors
+#
+# BSBENCH (C5_BS_PROBE builds only): LUT address check for the 2048 x 8-bit LUT.
+# Every cycle: input byte -> O16..O23, O24..O26 = 1,0,1 (address 1280 + byte if the address is O16..O26),
+# emit the current LUT output.  bs_bench fills LUT8[i] = low 8 bits of a hash of i (BSLUT8 prints which i matches).
+
+cfg prefetch true
+cfg eof_on upstream
+cfg trailing_bytes 8
+cfg lut_width_bits 8
+
+loop:
+	set 0..7 L0..L7,
+	set 16..23 0..7,
+	set 24 H,
+	set 25 L,
+	set 26 H,
+	write 8,
+	read 8,
+	jmp loop

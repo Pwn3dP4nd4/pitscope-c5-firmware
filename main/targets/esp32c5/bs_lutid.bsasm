@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ESPsoup contributors
+#
+# BSBENCH (C5_BS_PROBE builds only): LUT timing/addressing check.  LUT[i] = i (1024 x 16 bit).
+# Every cycle: input byte routed to O22..O29 (O30..O31 = 0), emit the current LUT output as 16 bits.
+# The output shows which input byte each LUT value belongs to (latency) and how the address bits map.
+# Measured: out[k + 1] = ((in[k] & 15) << 6), i.e. the address is O16..O25 and the LUT answers one cycle later.
+
+cfg prefetch true
+cfg eof_on upstream
+cfg trailing_bytes 8
+cfg lut_width_bits 16
+
+loop:
+	set 0..15 L0..L15,
+	set 22..29 0..7,
+	set 30..31 L,
+	write 16,
+	read 8,
+	jmp loop

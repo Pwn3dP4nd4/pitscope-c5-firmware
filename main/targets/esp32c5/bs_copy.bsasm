@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ESPsoup contributors
+#
+# BSBENCH (C5_BS_PROBE builds only): plain copy, 4 bytes per BitScrambler cycle.
+# Upper bound of the loopback throughput (DMA in -> BitScrambler -> DMA out).
+
+cfg prefetch true
+cfg eof_on upstream
+cfg trailing_bytes 8
+
+loop:
+	set 0..31 0..31,
+	write 32,
+	read 32,
+	jmp loop

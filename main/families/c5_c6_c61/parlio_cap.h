@@ -589,6 +589,98 @@ static unsigned vc_next_every(unsigned n, int dir) {
 }
 #define VC_EVERY_MIN 2u
 #define VC_EVERY_MAX 64u
+
+#if defined(C5_BS_PROBE)
+/* VFMSRC 2 (C5_BS_PROBE builds, experimental): the FM discriminator runs in the BitScrambler (bs_vfdisc.bsasm),
+ * the CPU keeps the line logic.  Pipeline: while the CPU processes block k, the BitScrambler converts block k + 1
+ * (8 KB in -> 2048 phase steps out); vbs_next() hands out block k with s->bsd = its steps. */
+#include "bs_loop.h"
+BITSCRAMBLER_PROGRAM(vbs_prog, "bs_vfdisc");
+#define VBS_OUT (PE_BLK / 4 + 64u)
+typedef struct {
+    bitscrambler_handle_t h; uint8_t *d[2]; uint32_t n;
+    const uint8_t *x; uint32_t gap, cons0; int64_t t16;                         /* block in the BitScrambler */
+    uint32_t errs, short_out, late; uint64_t wait_us, cpu_cyc;
+    uint32_t chk, chk_bad, chk_first;                                         /* every 256th block: steps vs CPU model */
+    int16_t *sa, *sb; uint32_t sh_n, sh_bins, sh_wrap, sh_big; int64_t sh_sum; /* every 16th block: bins vs vf_disc_p8 */
+} vbs_t;
+static vbs_t vbs_last; static bool vbs_have;
+/* GDMA arbitration: all channels default to priority 0 (round robin); with the BitScrambler's two channels reading
+ * and writing SRAM the PARLIO RX channel loses ~0.3 % of the samples (PSTAT rate 39.87 instead of 40.00 MS/s, FIFO
+ * overflow, no gap reported).  VBSPRIO p (0..5) = priority of the PARLIO RX channel during VFMSRC 2/3 runs. */
+static unsigned vbs_prio = 5; static int vbs_prio_ch = -1;
+static int vbs_parlio_prio(unsigned prio) {
+    for (unsigned c = 0; c < GDMA_LL_AHB_PAIRS_PER_GROUP; c++)
+        if (AHB_DMA.channel[c].in.in_peri_sel.peri_in_sel_chn == SOC_GDMA_TRIG_PERIPH_PARLIO0) { ahb_dma_ll_rx_set_priority(&AHB_DMA, c, prio); return (int)c; }
+    return -1;
+}
+static int vbs_k = 0;            /* VBSK: step window [k - 16, k + 15] sectors of 312.5 kHz (k 0: -5.0..+4.7 MHz).  Live NTSC
+                                  * (R3, LO 2 MHz below): k 0 and 4 lock like the CPU, k 6 does not (noise steps below -3.1 MHz) */
+static void vbs_make_lut(uint8_t *l, int k) {
+    memset(l, 0, 2048);
+    for (unsigned pp = 0; pp < 32; pp++)
+        for (unsigned pn = 0; pn < 32; pn++) l[pp * 32 + pn] = (uint8_t)(int8_t)vf_step5(pn, pp, k);
+    for (unsigned b = 0; b < 256; b++) l[1024 + b] = (uint8_t)vf_q5(vf_ptab[b]);
+}
+static esp_err_t vbs_open(vbs_t *v) {
+    memset(v, 0, sizeof(*v));
+    uint8_t *lut = heap_caps_malloc(2048, MALLOC_CAP_8BIT);
+    v->d[0] = heap_caps_aligned_alloc(64, VBS_OUT, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    v->d[1] = heap_caps_aligned_alloc(64, VBS_OUT, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    v->sa = heap_caps_malloc(PE_BLK / 8 * sizeof(int16_t), MALLOC_CAP_8BIT); v->sb = heap_caps_malloc(PE_BLK / 8 * sizeof(int16_t), MALLOC_CAP_8BIT);
+    esp_err_t e = lut && v->d[0] && v->d[1] && v->sa && v->sb ? ESP_OK : ESP_ERR_NO_MEM;
+    if (!e) { vbs_make_lut(lut, vbs_k); e = bsl_open(&v->h, vbs_prog, lut, 2048, PE_BLK, 32); }
+    free(lut);
+    if (e) { free(v->d[0]); free(v->d[1]); free(v->sa); free(v->sb); v->d[0] = v->d[1] = NULL; v->sa = v->sb = NULL; }
+    return e;
+}
+static void vbs_close(vbs_t *v) {
+    if (v->h) { if (v->n) (void)bsl_wait(v->h, NULL, pdMS_TO_TICKS(5)); bitscrambler_free(v->h); v->h = NULL; }
+    free(v->d[0]); free(v->d[1]); free(v->sa); free(v->sb); v->d[0] = v->d[1] = NULL; v->sa = v->sb = NULL;
+    vbs_last = *v; vbs_have = true;
+}
+/* Next block for the CPU (the one the BitScrambler has just finished), or NULL (capture timeout). */
+static const uint8_t *vbs_next(pe_t *e, vbs_t *v, vf_t *s, uint32_t *gap, int64_t *t16, uint32_t *cons0) {
+    for (;;) {
+        uint32_t g; int64_t t; const uint8_t *x = pe_next(e, &g, &t);
+        if (!x) return NULL;
+        unsigned slot = v->n & 1u; bool had = v->n > 0;
+        const uint8_t *px = v->x; uint32_t pg = v->gap, pc = v->cons0; int64_t pt = v->t16;
+        if (had) {
+            size_t w = 0; int64_t a = esp_timer_get_time();
+            if (!bsl_wait(v->h, &w, pdMS_TO_TICKS(5))) v->errs++;
+            else if (w < PE_BLK / 4 + 1) v->short_out++;
+            v->wait_us += esp_timer_get_time() - a;
+        }
+        if (bsl_start(v->h, x, PE_BLK, v->d[slot], VBS_OUT)) v->errs++;
+        v->x = x; v->gap = g; v->t16 = t; v->cons0 = e->cons - PE_BLK; v->n++;
+        if (had) {
+            s->bsd = (const int8_t *)v->d[slot ^ 1u] + 1; *gap = pg; *t16 = pt; *cons0 = pc;
+            if ((v->n & 254u) == 128u) {               /* live check, both output buffers: steps of px vs the CPU model */
+                unsigned bad = 0, first = 0, qp = vf_q5(vf_ptab[px[3]]);
+                for (unsigned g = 1; g < PE_BLK / 4; g++) {
+                    unsigned q = vf_q5(vf_ptab[px[4 * g + 3]]);
+                    if (s->bsd[g] != vf_step5(q, qp, s->bsk)) { if (!bad) first = g; bad++; }
+                    qp = q;
+                }
+                v->chk++; if (bad) { v->chk_bad++; if (!v->chk_first) v->chk_first = first | (bad << 16) | ((slot ^ 1u) << 31); }
+            }
+            if ((v->n & 30u) == 16u) {                 /* shadow: bins of px from the BitScrambler steps vs vf_disc_p8 */
+                unsigned pa = vf_ptab[px[3]], pb = vf_q5(pa);
+                vf_disc_p8(px, PE_BLK / 8, vf_ptab, &pa, v->sa);
+                vf_disc_bs(px, s->bsd, PE_BLK / 8, vf_ptab, &pb, s->bsk, v->sb);
+                for (unsigned b = 1; b < PE_BLK / 8; b++) {
+                    int df = v->sb[b] - v->sa[b];
+                    v->sh_sum += df; if (df > 128 || df < -128) v->sh_wrap++; else if (df > 16 || df < -16) v->sh_big++;
+                }
+                v->sh_n++; v->sh_bins += PE_BLK / 8 - 1;
+            }
+            if (vfm_src == 3) s->bsd = NULL;           /* VFMSRC 3: pipeline as 2, CPU discriminator */
+            return px;
+        }
+    }
+}
+#endif
 static bool vfm_run_p8(vf_t *s) {
     s->fin = 20000000; s->src = 1;
     if (!vf_init(s)) { reply("ERR vfm_args\n"); return false; }
@@ -613,10 +705,27 @@ static bool vfm_run_p8(vf_t *s) {
     uint32_t c_drop_seen = 0; unsigned quiet = 0; int32_t w_ema = 0;
     static pe_t e;
     char h[160];
+    s->bsd = NULL;
+#if defined(C5_BS_PROBE)
+    static vbs_t vb; const bool bsm = vfm_src >= 2;
+    s->bsk = vbs_k;
+    if (bsm) {
+        esp_err_t be = vbs_open(&vb);
+        if (be) { ring_close(); free(tab); free(out); free(bins); free(runs); free(cout); snprintf(h, sizeof(h), "ERR vfm_bitscrambler %d\n", (int)be); reply(h); return false; }
+    }
+#endif
     pc_level_robust = true;
     esp_err_t pe_err = pe_start(&e);
     pc_level_robust = false;
-    if (pe_err) { ring_close(); free(tab); free(out); free(bins); free(runs); reply("ERR vfm_parlio\n"); return false; }
+#if defined(C5_BS_PROBE)
+    if (bsm && !pe_err) vbs_prio_ch = vbs_parlio_prio(vbs_prio);
+#endif
+    if (pe_err) {
+#if defined(C5_BS_PROBE)
+        if (bsm) vbs_close(&vb);
+#endif
+        ring_close(); free(tab); free(out); free(bins); free(runs); reply("ERR vfm_parlio\n"); return false;
+    }
     if (vc) {   /* colour: 4 more fields in the OK line (nseg, every or 0 = automatic, step, colour budget); own 1/8 of the USB budget */
         vc->rate = s->rate_Bps / 8;
         snprintf(h, sizeof(h), "OK VFM %u %u %u %u %u %u %u %u %u %u %u %" PRIu32 "\n", s->fin, s->D, s->px, s->std_force, s->pol_force, s->sel, s->rate_Bps, PE_BLK,
@@ -629,12 +738,21 @@ static bool vfm_run_p8(vf_t *s) {
     int64_t last_progress = esp_timer_get_time(); unsigned last_tail = 0;
     for (;;) {
         uint32_t gap; int64_t t16;
+#if defined(C5_BS_PROBE)
+        uint32_t cons0 = 0;
+        const uint8_t *x = bsm ? vbs_next(&e, &vb, s, &gap, &t16, &cons0) : pe_next(&e, &gap, &t16);
+#else
         const uint8_t *x = pe_next(&e, &gap, &t16);
+#endif
         if (!x) { why = "capture_error"; break; }
         uint32_t c1 = esp_cpu_get_cycle_count();
         if (!fb) ft_us = t16 / 16;
         pend_gap += gap;
         fnl += vf_block_p8(s, x, PE_BLK, gap, t16, out + fnl * rec, maxl - fnl);
+#if defined(C5_BS_PROBE)
+        if (bsm) { if ((uint32_t)(pc_rx.prod - cons0) > PE_RING) { e.late++; vb.late++; } vb.cpu_cyc += esp_cpu_get_cycle_count() - c1; }
+        else
+#endif
         pe_done(&e);
         if (++fb >= PFR || fnl + 6 > maxl) {
             if (fnl || ++idle >= 12) {        /* idle frames (nlines 0) keep the host informed while unlocked */
@@ -675,7 +793,14 @@ static bool vfm_run_p8(vf_t *s) {
         if (st_tail != last_tail || !ring_used()) { last_tail = st_tail; last_progress = esp_timer_get_time(); }
         if (esp_timer_get_time() - last_progress > 2000000) { why = "stalled"; break; }
     }
+#if defined(C5_BS_PROBE)
+    if (bsm && vbs_prio_ch >= 0) ahb_dma_ll_rx_set_priority(&AHB_DMA, (uint32_t)vbs_prio_ch, 0);
+#endif
     pe_stop(&e);
+#if defined(C5_BS_PROBE)
+    if (bsm) vbs_close(&vb);
+    s->bsd = NULL;
+#endif
     ring_close();
     vf_last = *s; vf_have = true;
     if (vc) { vc_last = *vc; vc_last.out = NULL; vc_have = true; vf_last.vc = &vc_last; s->vc = NULL; }
@@ -739,10 +864,30 @@ static bool stream_plan_p8(unsigned out, unsigned *R1, unsigned *R2) {
 static bool parlio_command(char *line) {
     unsigned n, rate, bits = 0; char extra; int32_t off = 0; int m;
     if (line[0] == 'P' && pc_command(line)) return true;
+#if defined(C5_BS_PROBE)
+    if (sscanf(line, "VFMSRC %u %c", &n, &extra) == 1 && n <= 3) { vfm_src = n; reply("OK\n"); return true; }
+    if (sscanf(line, "VBSK %d %c", (int *)&n, &extra) == 1 && (int)n >= -8 && (int)n <= 8) { vbs_k = (int)n; reply("OK\n"); return true; }
+    if (sscanf(line, "VBSPRIO %u %c", &n, &extra) == 1 && n <= GDMA_LL_CHANNEL_MAX_PRIORITY) { vbs_prio = n; reply("OK\n"); return true; }
+    if (!strcmp(line, "VBSPRIO?")) { char h[48]; snprintf(h, sizeof(h), "VBSPRIO %u ch %d\n", vbs_prio, vbs_prio_ch); reply(h); return true; }
+    if (!strcmp(line, "VBSK?")) { char h[48]; snprintf(h, sizeof(h), "VBSK %d %.2f %.2f MHz\n", vbs_k, (vbs_k - 16) * 0.3125, (vbs_k + 15) * 0.3125); reply(h); return true; }
+    if (!strcmp(line, "VBSTAT?")) {   /* last VFMSRC 2 run: BitScrambler blocks, errors, short outputs, late blocks, wait and CPU per block */
+        char h[320]; const vbs_t *v = &vbs_last;
+        if (!vbs_have) { reply("VBSTAT none\n"); return true; }
+        snprintf(h, sizeof(h), "VBSTAT blocks %" PRIu32 " errs %" PRIu32 " short %" PRIu32 " late %" PRIu32 " wait_us %.1f cpu_cpb %.3f chk %" PRIu32 " bad %" PRIu32 " first %" PRIu32 " nbad %" PRIu32 " slot %" PRIu32 "\n",
+                 v->n, v->errs, v->short_out, v->late, v->n ? (double)v->wait_us / v->n : 0.0, v->n ? (double)v->cpu_cyc / ((double)v->n * PE_BLK) : 0.0,
+                 v->chk, v->chk_bad, v->chk_first & 0xffffu, (v->chk_first >> 16) & 0x7fffu, v->chk_first >> 31);
+        reply(h);
+        /* shadow: bins compared, |diff| > 128 (2*pi), 16 < |diff| <= 128, mean diff in kHz (1 unit per 0.2 us = 19.53 kHz) */
+        snprintf(h, sizeof(h), "VBSHADOW blocks %" PRIu32 " bins %" PRIu32 " wrap %" PRIu32 " big %" PRIu32 " bias_khz %.1f\n", v->sh_n, v->sh_bins, v->sh_wrap, v->sh_big,
+                 v->sh_bins ? (double)v->sh_sum / v->sh_bins * 19.53125 : 0.0);
+        reply(h); return true;
+    }
+#else
     if (sscanf(line, "VFMSRC %u %c", &n, &extra) == 1 && n <= 1) { vfm_src = n; reply("OK\n"); return true; }
+#endif
     if (sscanf(line, "STRSRC %u %c", &n, &extra) == 1 && n <= 1) { st_src = n; reply("OK\n"); return true; }
     if (!strcmp(line, "STRSRC?")) { reply(st_src ? "STRSRC 1 PARLIO\n" : "STRSRC 0 DUMP\n"); return true; }
-    if (!strcmp(line, "VFMSRC?")) { reply(vfm_src ? "VFMSRC 1 PARLIO\n" : "VFMSRC 0 DUMP\n"); return true; }
+    if (!strcmp(line, "VFMSRC?")) { reply(vfm_src == 3 ? "VFMSRC 3 PARLIO+BITSCRAMBLER pipeline, CPU discriminator\n" : vfm_src == 2 ? "VFMSRC 2 PARLIO+BITSCRAMBLER\n" : vfm_src ? "VFMSRC 1 PARLIO\n" : "VFMSRC 0 DUMP\n"); return true; }
     if (!strncmp(line, "VCDATA", 6) && (line[6] == ' ' || !line[6])) { vc_data(line + 6); return true; }
     if (vfm_src && !strncmp(line, "VFM ", 4)) {
         unsigned div; int nn = 0; static vf_t vs;

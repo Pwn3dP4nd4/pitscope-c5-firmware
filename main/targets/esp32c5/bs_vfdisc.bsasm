@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ESPsoup contributors
+#
+# FM discriminator for VFM on the PARLIO ring (VFMSRC 2, C5_BS_PROBE builds), BitScrambler loopback.
+#
+# Input: PARLIO bytes at 40 MS/s, I = low nibble, Q = high nibble (4-bit signed window).  Like the CPU path
+# (vf_disc_p8) only every 4th byte is a phase point (bytes 3, 7, 11, ...: 10 MS/s, lag 0.1 us, |f| < 5 MHz).
+# Per group of 4 input bytes one output byte: the wrapped phase step of the group's phase point against the
+# previous one, in 2*pi/32 units (int8, -16..15).  The CPU adds two steps per 0.2 us bin and scales by 8 to the
+# 2*pi/256 units of vf_disc_p8 (vf_disc_bs in demod_dsp.h).
+#
+# LUT 2048 x 8 bit (vbs_make_lut), address = O16..O26 of the previous cycle (measured, BSLUT8):
+#   [1024 + byte]                 -> phase of the byte, 5 bits (round(vf_ptab / 8) mod 32)
+#   [p_prev * 32 + p_now]         -> ((p_now - p_prev + 16) mod 32) - 16
+# Two instructions per 4 bytes (0.5 per byte): half of the ~40 M instructions/s at 40 MB/s.
+# Output: out[0] = LUT[0] (start-up), out[g + 1] = step of group g; group 0 is taken against p_prev = 0, the CPU
+# replaces it with the step against the last phase point of the previous block.
+
+cfg prefetch true
+cfg eof_on upstream
+cfg trailing_bytes 16
+cfg lut_width_bits 8
+
+loop:
+	# LUT holds the step addressed in the previous instruction: emit it.  Address the phase of byte 3
+	# (input bits 24..31) of the current group; carry p_now (O8..O12 of the previous instruction).
+	set 0..7 L0..L7,
+	set 16..23 24..31,
+	set 24..25 L,
+	set 26 H,
+	set 8..12 O8..O12,
+	write 8,
+	read 32
+
+	# LUT holds the phase of this group's point: address [p_prev * 32 + p_now], keep p_now for the next group.
+	set 16..20 L0..L4,
+	set 21..25 O8..O12,
+	set 26 L,
+	set 8..12 L0..L4,
+	jmp loop

@@ -73,6 +73,10 @@ typedef struct {
     /* PARLIO source (vf_block_p8): 1 = bytes from parlio_cap.h; carried phase point, absolute byte count of the
      * next block, prediction floor after a relock (no line twice), phase re-init flag */
     unsigned src, pphase, pinit; int64_t sabs, done16;
+    /* phase steps of this block from the BitScrambler discriminator (bs_vfdisc.bsasm, VFMSRC 2), one int8 per 4 bytes
+     * in 2*pi/32 units; NULL = CPU discriminator vf_disc_p8.  Set by the caller before every vf_block_p8. */
+    const int8_t *bsd;
+    int bsk;                 /* step window of bsd in 2*pi/32 sectors: steps lie in [k - 16, k + 15] (see vf_step5) */
     /* colour (VFMCOLOR, PARLIO source only; NULL = off): the raw bytes of the current window = the last cx_keepb
      * bytes of the previous block (cx_tail) followed by the current block (cx_cur); cx_abs0 = absolute byte index of
      * window byte 0 (phase reference of the subcarrier oscillator) */
@@ -686,6 +690,33 @@ static void __attribute__((noinline)) VFP_ATTR vf_disc_p8(const uint8_t *restric
     }
     *pp = p;
 }
+/* BitScrambler discriminator (VFMSRC 2): the same phase points with a 5-bit phase, q = round(vf_ptab / 8) mod 32.
+ * d[g] = wrapped step of phase point 4g + 3 against the previous one (2*pi/32), computed by bs_vfdisc.bsasm; d[0] is
+ * taken there against an unknown start and recomputed here against the carried point *pp (5-bit in this mode).
+ * Bins: two steps x 8 = the 2*pi/256 scale of vf_disc_p8.  The quantisation error telescopes like the CPU path's
+ * (bin error = end-point errors only): rms 1/32 cycle / sqrt(6) per bin, ~64 kHz at 0.2 us. */
+static inline unsigned vf_q5(unsigned t) { return ((t + 4u) >> 3) & 31u; }
+/* Wrapped 5-bit phase step in the window [k - 16, k + 15] sectors (1 sector per 0.1 us = 312.5 kHz).  k = 0 is the
+ * symmetric +-5 MHz window of the CPU path; the BitScrambler path shifts it towards the signal: with the LO ~2 MHz
+ * below the carrier, white reaches +4.5..5 MHz, where the coarser 5-bit phase already wrapped (BSDISC on a live NTSC
+ * transmitter: single bins off by one cycle, sync lost).  bs_vfdisc's LUT holds the same function. */
+static inline int vf_step5(unsigned q, unsigned p, int k) { return (int)((q - p - (unsigned)k + 16u) & 31u) - 16 + k; }
+static void VFP_ATTR vf_disc_bs(const uint8_t *restrict x, const int8_t *restrict d, unsigned nb, const uint8_t *restrict tab, unsigned *pp,
+                                int k, int16_t *restrict v) {
+    if (!nb) return;
+    int d0 = vf_step5(vf_q5(tab[x[3]]), *pp, k);
+    v[0] = (int16_t)((d0 + d[1]) * 8);
+    unsigned b = 1;
+    /* 4 bins per pass, loads first (in-order core, load-use stalls), as vf_disc_p8 */
+    for (; b + 4 <= nb; b += 4) {
+        const int8_t *q = d + 2 * b;
+        int a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], a4 = q[4], a5 = q[5], a6 = q[6], a7 = q[7];
+        v[b] = (int16_t)((a0 + a1) << 3); v[b + 1] = (int16_t)((a2 + a3) << 3);
+        v[b + 2] = (int16_t)((a4 + a5) << 3); v[b + 3] = (int16_t)((a6 + a7) << 3);
+    }
+    for (; b < nb; b++) v[b] = (int16_t)((d[2 * b] + d[2 * b + 1]) * 8);
+    *pp = vf_q5(tab[x[8 * nb - 1]]);
+}
 /* One block of n bytes (n multiple of 8); gap_in = bytes missing before it (ring overrun, else 0); t0_16 = time of
  * x[0] in 1/16 us.  s->bins needs VFP_KEEP + n/8 + 1 entries.  Same record output as vf_block. */
 static unsigned DM_ATTR vf_block_p8(vf_t *s, const uint8_t *x, unsigned n, uint32_t gap_in, int64_t t0_16, uint8_t *out, unsigned max_lines) {
@@ -707,8 +738,9 @@ static unsigned DM_ATTR vf_block_p8(vf_t *s, const uint8_t *x, unsigned n, uint3
         if (s->vc->bucket > 8192) s->vc->bucket = 8192;
     }
     if (!s->locked && s->acq_wait) { s->acq_wait--; s->prev_n = 0; s->pinit = 1; s->sabs += n; return 0; }   /* searching: every 4th block */
-    if (s->pinit) { s->pphase = s->tab[x[3]]; s->pinit = 0; }
-    vf_disc_p8(x, nbn, s->tab, &s->pphase, s->bins + keep);
+    if (s->pinit) { s->pphase = s->bsd ? vf_q5(s->tab[x[3]]) : s->tab[x[3]]; s->pinit = 0; }
+    if (s->bsd) vf_disc_bs(x, s->bsd, nbn, s->tab, &s->pphase, s->bsk, s->bins + keep);
+    else vf_disc_p8(x, nbn, s->tab, &s->pphase, s->bins + keep);
     const unsigned nb = keep + nbn;
     s->bins[nb] = 0;
     /* colour: raw bytes of this window (the keep bins are the last keep * 8 bytes of the previous block) */

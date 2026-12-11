@@ -193,6 +193,9 @@ static bool acquire_iq(unsigned n,unsigned divider,unsigned *capture_us) {
 #if defined(C5_GAP_PROBE)
 #include "c5_gap_probe.h"
 #endif
+#if defined(C5_BS_PROBE)
+#include "c5_bs_probe.h"
+#endif
 #endif
 
 static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
@@ -311,6 +314,9 @@ static void handle_command(char *line) {
     if(opt_command(line))return;
 #if defined(C5_GAP_PROBE)
     if(gap_probe_command(line))return;
+#endif
+#if defined(C5_BS_PROBE)
+    if(bs_probe_command(line))return;
 #endif
 #endif
     if (spectrum_command(line, frequency_mhz, spectrum_acquire)) return;
