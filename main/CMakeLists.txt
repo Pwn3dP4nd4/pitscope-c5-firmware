@@ -59,8 +59,8 @@ elseif(IDF_TARGET STREQUAL "esp32c5" OR IDF_TARGET STREQUAL "esp32c6" OR IDF_TAR
         list(APPEND probes C5_GAP_PROBE)
         option(C5_BS_PROBE "Build C5 BitScrambler throughput diagnostics (never package)" OFF)
         list(APPEND probes C5_BS_PROBE)
-        # Required unconditionally: component requirements are resolved before cache options are known;
-        # nothing of the driver is linked unless C5_BS_PROBE uses it.
+        # The FM-video discriminator in the BitScrambler (VFMSRC 2, bs_vfdisc.bsasm) is part of every C5 build;
+        # the other BitScrambler programs and checks only of C5_BS_PROBE.
         list(APPEND dependencies esp_driver_bitscrambler)
     endif()
 endif()
@@ -88,12 +88,15 @@ endif()
 if(IDF_TARGET STREQUAL "esp32c2")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=soc_get_available_memory_regions")
 endif()
+if(IDF_TARGET STREQUAL "esp32c5")
+    target_bitscrambler_add_src("${target_dir}/bs_vfdisc.bsasm")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE C5_VFM_BS=1)
+endif()
 if(IDF_TARGET STREQUAL "esp32c5" AND C5_BS_PROBE)
     target_bitscrambler_add_src("${target_dir}/bs_copy.bsasm")
     target_bitscrambler_add_src("${target_dir}/bs_lut2.bsasm")
     target_bitscrambler_add_src("${target_dir}/bs_lutid.bsasm")
     target_bitscrambler_add_src("${target_dir}/bs_lutid8.bsasm")
-    target_bitscrambler_add_src("${target_dir}/bs_vfdisc.bsasm")
 endif()
 foreach(probe IN LISTS probes)
     if(${probe})

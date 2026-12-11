@@ -304,7 +304,7 @@ integer-only and compiles unchanged on the host (bit-exact test vectors).
 `VFM <rate_idx> [<D> [<px> [<std> [<pol> [<sel> [<kBps>]]]]]]`
 
 * `rate_idx` 2 = 20 MS/s (default `D` = 2) or 3 = 10 MS/s (`D` = 1). With
-  `VFMSRC 1` (default) the samples come from the [PARLIO path](#gap-free-parlio-path).
+  `VFMSRC 1` or `2` (default) the samples come from the [PARLIO path](#gap-free-parlio-path).
 * `D`: phase of every D-th sample, wrapped phase differences over D samples
   summed per 0.2 µs bin (telescoping, so the noise of a bin depends only on its
   end points). Valid for |f − LO| < fs/(2D). Phase via a 64×64 arctangent table
@@ -578,7 +578,7 @@ the path carries **40 MS/s with 4 bits of I and 4 bits of Q**:
 | `PSTAT?` | last PARLIO run: `blocks bytes lost overruns late duty maxlag lsb peak sec rate cpb` (`lsb`: at the end), after `VFM` also `win lsb0 changes blocks_per_lsb …` |
 | `PDC 0/1` | DC calibration before every PARLIO run (default 1, manual gain only) |
 | `PWIN 0/1` | adaptive 4-bit window during `VFM` runs (default 1) |
-| `VFMSRC 0/1`, `VFMSRC?` | source of `VFM`: 1 = PARLIO (default), 0 = dump engine |
+| `VFMSRC 0/1/2`, `VFMSRC?` | source of `VFM`: 2 = PARLIO with the FM discriminator in the BitScrambler (default, `VFMBS`; pitscope-c5: every C5 build, falls back to 1 if the BitScrambler cannot be opened), 1 = PARLIO with the CPU discriminator, 0 = dump engine. `VFMSRC 3` and `VBSK`, `VBSPRIO`, `VBSTAT?` only in `-DC5_BS_PROBE=ON` builds |
 | `STRSRC 0/1`, `STRSRC?` | source of `STREAM8/16` without an explicit hardware rate: 0 = dump engine (default), 1 = PARLIO |
 | `PMAP`, `PPINS`, `PDRIVE`, `PEDGE`, `PMODEM`, `PCFG?`, `PDIAG`, `PBENCH` | diagnostics: line map, pads, drive strength, sampling edge, dump mode, bus activity, cycles |
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 ESPsoup contributors
 #
-# FM discriminator for VFM on the PARLIO ring (VFMSRC 2, C5_BS_PROBE builds), BitScrambler loopback.
+# FM discriminator for VFM on the PARLIO ring (VFMSRC 2, default on the C5), BitScrambler loopback.
 #
 # Input: PARLIO bytes at 40 MS/s, I = low nibble, Q = high nibble (4-bit signed window).  Like the CPU path
 # (vf_disc_p8) only every 4th byte is a phase point (bytes 3, 7, 11, ...: 10 MS/s, lag 0.1 us, |f| < 5 MHz).
