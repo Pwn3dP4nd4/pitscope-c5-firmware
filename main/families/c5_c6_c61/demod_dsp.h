@@ -595,7 +595,9 @@ static unsigned VFP_ATTR vfz_line(vf_t *s, unsigned mad, uint8_t *o, uint8_t *db
     if (len > cap) { o[0] = 255; o[1] = 0; s->zscr[0] = x[0]; memset(s->zscr + 1, 0, cap - 3); len = cap; }   /* flat line (not reached) */
     memcpy(o + VFZ_HDR, s->zscr, len - VFZ_HDR);
     if (s->rate_Bps) {
-        const int32_t tgt16 = s->zR16 + (s->bucket - 4096) / 64, err16 = (int32_t)(VFZ_REC + len) * 16 - tgt16;
+        /* the budget of a line period goes to the lines the CPU governor slices (sfrac/256 of them) */
+        const int32_t r16 = s->sfrac >= 256 ? s->zR16 : (int32_t)(((int64_t)s->zR16 * 256) / (s->sfrac < 32 ? 32 : s->sfrac));
+        const int32_t tgt16 = r16 + (s->bucket - 4096) / 64, err16 = (int32_t)(VFZ_REC + len) * 16 - tgt16;
         int32_t g = s->zg + (int32_t)(((int64_t)s->zg * err16 + (err16 > 0 ? 32768 : -32768)) / 65536);
         s->zg = g < 256 ? 256 : g > (255 << 8) ? (255 << 8) : g;
     }
@@ -649,10 +651,13 @@ DM_INLINE int32_t vf_mean_z(const vf_t *s, int32_t b0, int32_t b1) {      /* Q4 
 #define VC_F_FIELD2 16u
 #define VC_F_NTSC 32u
 #define VC_TMP 560u
+#define VC_WT 528u                /* oscillator table entries (cos, sin): the longest sum, 2104 bytes / 4 segments / step 1 */
 typedef struct vc_s {
     unsigned nseg, every, step;                         /* config: segments per line 4..64, every n-th line, phase of every step-th byte (1, 2, 4) */
     /* derived by vc_setup for the detected standard */
-    int std; unsigned P, G, segb, sgr, soff, a0, b0, bgr, boff, gc; uint32_t incb; int16_t wc[11], ws[11];   /* bin weights, Q10 */
+    int std; unsigned P, segb, sgr, soff, a0, b0, bgr, boff, gc; uint32_t incb;
+    int16_t *wt;                                        /* caller: 2 * VC_WT int16 (oscillator table, filled by vc_setup) */
+    int32_t wm[2][2];                                   /* mean of the table over the burst / segment sums (cos, sin; Q16) */
     /* state */
     int32_t pbr, pbi; uint32_t pb_lc; int pb_ok;        /* burst of the line before a colour line (>> 4) */
     unsigned rang;                                      /* reference phase of the last two-burst line (2*pi/256), fallback */
@@ -677,15 +682,6 @@ static void vc_setup(vc_t *c, int std) {
     /* the lag-S phase step is a boxcar of S bytes: gain sinc(S fsc / 40 MHz) at the subcarrier, compensated (Q12) */
     static const uint16_t GC[2][3] = {{4180, 4447, 5797}, {4150, 4320, 5106}};
     c->gc = GC[pal ? 0 : 1][S == 1 ? 0 : S == 2 ? 1 : 2];
-    int32_t slip = (int32_t)(c->P * S * c->incb);       /* residual phase per group (Q32 cycles) */
-    uint32_t as = (uint32_t)(slip < 0 ? -slip : slip);
-    c->G = as ? (unsigned)(357913941u / as) : 64;       /* 2^32 / 12: <= 30 deg over one run */
-    if (c->G < 1) c->G = 1;
-    if (c->G > 64) c->G = 64;
-    for (unsigned m = 0; m < c->P; m++) {              /* exp(-j m w_s) of the P bins (Q10), the run phase is applied once per run */
-        unsigned i = (unsigned)((m * S * c->incb + (1u << 23)) >> 24) & 255u;
-        c->wc[m] = (int16_t)((vc_sin_tab[(i + 64) & 255] + 8) >> 4); c->ws[m] = (int16_t)((vc_sin_tab[i] + 8) >> 4);
-    }
     const unsigned AB = pal ? 2080 : 2104;              /* active line 52 / 52.6 us */
     c->a0 = pal ? 420 : 376;                            /* 10.5 / 9.4 us after the sync edge */
     c->segb = AB / c->nseg;
@@ -695,41 +691,52 @@ static void vc_setup(vc_t *c, int std) {
     const unsigned BL = pal ? 63 : 70;
     c->bgr = BL / S / c->P; if (!c->bgr) c->bgr = 1;
     c->boff = (BL - c->bgr * c->P * S) / 2;
+    /* oscillator relative to the first sample of a sum: wt[2i], wt[2i+1] = cos, sin (Q14) of i * S * w_sc; its mean
+     * over the n samples of a burst / segment sum removes the luma (DC) from the mixed sum exactly */
+    const unsigned nb = c->bgr * c->P, ns = c->sgr * c->P, nm = nb > ns ? nb : ns;
+    int64_t a[2][2] = {{0, 0}, {0, 0}};
+    for (unsigned i = 0; i < nm && i < VC_WT; i++) {
+        const unsigned k = (unsigned)((i * S * c->incb + (1u << 23)) >> 24) & 255u;
+        const int16_t co = vc_sin_tab[(k + 64) & 255], si = vc_sin_tab[k];
+        c->wt[2 * i] = co; c->wt[2 * i + 1] = si;
+        if (i < nb) { a[0][0] += co; a[0][1] += si; }
+        if (i < ns) { a[1][0] += co; a[1][1] += si; }
+    }
+    for (unsigned j = 0; j < 2; j++) for (unsigned m = 0; m < 2; m++) {
+        const int64_t n = j ? ns : nb;
+        c->wm[j][m] = (int32_t)((a[j][m] * 65536 + (a[j][m] < 0 ? -n / 2 : n / 2)) / n);
+    }
 }
 /* phase of (re, im) in 2*pi/256 units: scaled to |component| <= 31, then the 6-bit/6-bit cell table of the discriminator */
-static unsigned vc_angle(int64_t re, int64_t im) {
+static unsigned VFP_ATTR vc_angle(int64_t re, int64_t im) {
     while (re > 31 || re < -31 || im > 31 || im < -31) { re /= 2; im /= 2; }
     while (re && im && re < 16 && re > -16 && im < 16 && im > -16) { re *= 2; im *= 2; }
     return vf_atan_tab[((unsigned)re & 63u) | (((unsigned)im & 63u) << 6)];
 }
-static uint32_t vc_isqrt64(uint64_t v) {
+static uint32_t VFP_ATTR vc_isqrt64(uint64_t v) {
     uint64_t r = 0, b = 1ull << 62;
     while (b > v) b >>= 2;
     while (b) { if (v >= r + b) { v -= r + b; r = (r >> 1) + b; } else r >>= 1; b >>= 2; }
     return (uint32_t)r;
 }
-/* P bins of the lag-S phase steps (+128) over g groups of P samples, starting at x (x[-S] must be readable) */
-DM_INLINE void vc_acc_t(const uint8_t *restrict x, const uint8_t *restrict tab, unsigned g, int32_t *restrict acc, const unsigned P, const unsigned S) {
-    int32_t a[11];
-    for (unsigned m = 0; m < P; m++) a[m] = 0;
+/* Phase steps (lag S, centred) of n samples from x (x[-S] must be readable) mixed with the oscillator table:
+ * o = {sum d_i cos_i, sum d_i sin_i, sum d_i}.  |d| <= 128, |w| <= 2^14, n <= 528: fits 32 bits. */
+DM_INLINE void vc_mix_t(const uint8_t *restrict x, const uint8_t *restrict tab, const int16_t *restrict w, unsigned n, int32_t *restrict o, const unsigned S) {
+    int32_t ar = 0, ai = 0, sd = 0;
     unsigned p = tab[x[-(int)S]];
-    for (; g; g--, x += P * S) {
-        unsigned c[11];
-#pragma GCC unroll 11
-        for (unsigned m = 0; m < P; m++) c[m] = x[m * S];                  /* loads first (in-order core) */
-#pragma GCC unroll 11
-        for (unsigned m = 0; m < P; m++) c[m] = tab[c[m]];
-#pragma GCC unroll 11
-        for (unsigned m = 0; m < P; m++) { a[m] += (int32_t)((c[m] - p + 128u) & 255u); p = c[m]; }
+    for (; n >= 2; n -= 2, x += 2 * S, w += 4) {
+        const unsigned c0 = x[0], c1 = x[S];                                  /* loads first (in-order core) */
+        const unsigned q0 = tab[c0], q1 = tab[c1];
+        const int32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        const int32_t d0 = (int8_t)(uint8_t)(q0 - p), d1 = (int8_t)(uint8_t)(q1 - q0);
+        p = q1; sd += d0 + d1; ar += d0 * w0 + d1 * w2; ai += d0 * w1 + d1 * w3;
     }
-    for (unsigned m = 0; m < P; m++) acc[m] = a[m];
+    if (n) { const unsigned q0 = tab[x[0]]; const int32_t d0 = (int8_t)(uint8_t)(q0 - p); sd += d0; ar += d0 * w[0]; ai += d0 * w[1]; }
+    o[0] = ar; o[1] = ai; o[2] = sd;
 }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_9_1(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 9, 1); }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_9_2(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 9, 2); }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_11_1(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 11, 1); }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_11_2(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 11, 2); }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_9_4(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 9, 4); }
-static void __attribute__((noinline)) VFP_ATTR vc_acc_11_4(const uint8_t *x, const uint8_t *t, unsigned g, int32_t *a) { vc_acc_t(x, t, g, a, 11, 4); }
+static void __attribute__((noinline)) VFP_ATTR vc_mix_1(const uint8_t *x, const uint8_t *t, const int16_t *w, unsigned n, int32_t *o) { vc_mix_t(x, t, w, n, o, 1); }
+static void __attribute__((noinline)) VFP_ATTR vc_mix_2(const uint8_t *x, const uint8_t *t, const int16_t *w, unsigned n, int32_t *o) { vc_mix_t(x, t, w, n, o, 2); }
+static void __attribute__((noinline)) VFP_ATTR vc_mix_4(const uint8_t *x, const uint8_t *t, const int16_t *w, unsigned n, int32_t *o) { vc_mix_t(x, t, w, n, o, 4); }
 
 /* Window bytes [k - S, k + len) as one pointer (to byte k): directly, or copied into c->tmp if the range straddles
  * the tail of the previous block and the current block.  NULL if outside the window. */
@@ -742,37 +749,25 @@ static const uint8_t *vc_ptr(vc_t *c, const vf_t *s, int64_t k, unsigned len) {
     for (int64_t j = k - S; j < k + (int64_t)len; j++) c->tmp[j - (k - S)] = j < kb ? s->cx_tail[j] : s->cx_cur[j - kb];
     return c->tmp + S;
 }
-/* Mixed sum over gr groups from window byte k: re, im = sum_m (P*a_m - sum a) * exp(-j (theta_m + phoff)) (Q14 scale),
- * runs of <= G groups, theta_m = oscillator phase at sample m of the run's centre group; phoff (Q32 cycles) rotates
- * the result (the reference rotation is folded in here).  0 if outside the window. */
+/* Mixed sum over gr groups of P samples from window byte k: re, im = P * sum_i (d_i - mean d) * exp(-j (theta_i + phoff))
+ * (Q14 scale), theta_i = oscillator phase at sample i (absolute byte index); phoff (Q32 cycles) rotates the result
+ * (the reference rotation is folded in here).  One pass over the samples with the oscillator table relative to the
+ * first sample, then one rotation by the oscillator at that sample.  (It summed P bins per run of groups with a
+ * residual phase slip <= 30 deg and rotated every run: NTSC step 2, 11.25 deg per group, ran 2 groups, ~400 cycles of
+ * overhead per run, 1770 cycles per 16th of a line on the C5.)  0 if outside the window. */
 static int VFP_ATTR vc_sum(vc_t *c, const vf_t *s, int64_t k, unsigned gr, uint32_t phoff, int64_t *re, int64_t *im) {
-    const unsigned S = c->step, P = c->P, len = gr * P * S;
-    const uint8_t *x = vc_ptr(c, s, k, len);
+    const unsigned S = c->step, n = gr * c->P;
+    const uint8_t *x = vc_ptr(c, s, k, n * S);
     if (!x) return 0;
-    const uint32_t incs = c->incb * S;
-    int64_t sr = 0, si = 0;
-    while (gr) {
-        unsigned g = gr < c->G ? gr : c->G;
-        int32_t a[11];
-        switch (P * 4 + S) {
-        case 37: vc_acc_9_1(x, s->tab, g, a); break;
-        case 38: vc_acc_9_2(x, s->tab, g, a); break;
-        case 40: vc_acc_9_4(x, s->tab, g, a); break;
-        case 45: vc_acc_11_1(x, s->tab, g, a); break;
-        case 46: vc_acc_11_2(x, s->tab, g, a); break;
-        default: vc_acc_11_4(x, s->tab, g, a); break;
-        }
-        int32_t sum = 0; for (unsigned m = 0; m < P; m++) sum += a[m];
-        /* A - jB = sum_m v_m exp(-j m w_s) with the fixed Q10 bin weights (32 bit: |v| <= 64*255*11, 11 terms) */
-        int32_t A = 0, B = 0;
-        for (unsigned m = 0; m < P; m++) { int32_t v = a[m] * (int32_t)P - sum; A += v * c->wc[m]; B += v * c->ws[m]; }
-        /* run phase: oscillator at the first sample of the centre group (absolute byte k + (g-1)/2 groups), Q14 table */
-        uint32_t th = (uint32_t)(s->cx_abs0 + k) * c->incb + (uint32_t)((uint64_t)(g - 1) * P * incs / 2) + phoff + (1u << 23);
-        unsigned i = th >> 24; const int32_t cr = vc_sin_tab[(i + 64) & 255], cs = vc_sin_tab[i];
-        sr += (int64_t)cr * A - (int64_t)cs * B; si -= (int64_t)cs * A + (int64_t)cr * B;
-        x += g * P * S; k += g * P * S; gr -= g;
-    }
-    *re = (sr + 512) >> 10; *im = (si + 512) >> 10;       /* Q24 -> the Q14 scale of the reference formulas */
+    int32_t o[3];
+    if (S == 1) vc_mix_1(x, s->tab, c->wt, n, o);
+    else if (S == 2) vc_mix_2(x, s->tab, c->wt, n, o);
+    else vc_mix_4(x, s->tab, c->wt, n, o);
+    const int32_t *wm = c->wm[gr == c->bgr ? 0 : 1];
+    const int64_t A = o[0] - (((int64_t)o[2] * wm[0] + 32768) >> 16), B = o[1] - (((int64_t)o[2] * wm[1] + 32768) >> 16);
+    const uint32_t th = (uint32_t)(s->cx_abs0 + k) * c->incb + phoff + (1u << 23);
+    const unsigned i = th >> 24; const int64_t cr = vc_sin_tab[(i + 64) & 255], cs = vc_sin_tab[i];
+    *re = ((cr * A - cs * B) * (int64_t)c->P + 8192) >> 14; *im = (-(cs * A + cr * B) * (int64_t)c->P + 8192) >> 14;
     return 1;
 }
 static int8_t vc_q(int64_t x, int64_t inv, int64_t lim) {   /* round(x * inv / 2^46), clamped to int8 (|x| <= lim first) */
@@ -780,8 +775,10 @@ static int8_t vc_q(int64_t x, int64_t inv, int64_t lim) {   /* round(x * inv / 2
     int64_t v = (x * inv + (1ll << 45)) >> 46;
     return (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
 }
-/* Colour of one line (called by vf_lines for every line in order; e = sync edge, Q16 bins of the window) */
-static void DM_ATTR vc_line(vf_t *s, int64_t e, unsigned flags, int64_t t0_16) {
+/* Colour of one line (called by vf_lines for every line in order; e = sync edge, Q16 bins of the window).  In IRAM
+ * (device): it runs on every n-th line only, from flash the cache had evicted it (live ~37000 cycles per colour line
+ * against ~20000 in its sums). */
+static void __attribute__((noinline, optimize("Os"))) VFP_ATTR vc_line(vf_t *s, int64_t e, unsigned flags, int64_t t0_16) {
     vc_t *c = s->vc;
     const uint32_t lc = (uint32_t)s->line_ctr;
     const int col = lc % c->every == 0 && !(flags & VF_F_VBI), pre = (lc + 1) % c->every == 0;
@@ -958,7 +955,7 @@ static unsigned DM_ATTR vf_lines(vf_t *s, unsigned nb, int64_t t0_16, uint8_t *o
         int64_t a0 = e + act0;
         if (a0 < 0 || a0 + actL > nb16) s->l_drop_cut++;
         else if ((s->sel & VF_SEL_NOVBI) && (flags & VF_F_VBI)) s->l_vbi++;
-        else if (vf_shed(s)) { s->l_drop_cpu++; if (s->rate_Bps) s->bucket -= s->z ? s->zest : (int32_t)(VF_REC + s->px); }   /* (its budget share is spent: q does not drop) */
+        else if (vf_shed(s)) s->l_drop_cpu++;           /* (its budget share goes to the sliced lines: VFMZ q, above) */
         else if (s->rate_Bps && s->bucket < (s->z ? s->zest : (int32_t)(VF_REC + s->px))) s->l_drop_rate++;
         else if (nl < max_lines) {
             uint32_t q0 = DM_CYC();

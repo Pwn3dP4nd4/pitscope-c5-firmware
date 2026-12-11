@@ -366,7 +366,9 @@ line's k: u >> k ones, a zero, then the k low bits of u (lowest first); u >> k
 (also with `kBps` 0). With a budget, one q serves all lines (better quality per
 byte than a q per line); a slow controller moves it so the records fill the
 USB budget per line period plus the fill of the budget bucket, with ¾ step
-hysteresis (lost input and shed lines do not lower q). k comes from the line's
+hysteresis (lost input does not lower q; the budget of the lines the CPU
+governor sheds goes to the lines it slices: live at px 128 with 28 % shed,
+charging the shed lines left q at 12.9 and the link at 590 of ~765 kB/s). k comes from the line's
 mean |pixel step| (summed by the slicer) and q. `len` ≤ px + 1 (q is doubled
 for the rare line that does not fit). Decoder: `tools/vfz.py` (C through
 ctypes, pure Python fallback); `tools/vfm_color_view.py live … --z`. Host test:
@@ -639,13 +641,19 @@ do not fit through USB full speed.
   subcarrier oscillator whose phase is the *absolute* byte index × fsc/40 MHz
   (one phase-continuous oscillator for the whole run) and summed over the
   burst (central 70 %) and over `nseg` segments of the active line.
-* Cheap mixing: 9 bytes are 0.9976 PAL subcarrier cycles (NTSC: 11 bytes =
-  0.984 cycles), so the phase steps are first summed into 9 (11) bins by
-  sample index over runs of up to G groups (residual slip ≤ 30°), then each run
-  is combined with fixed Q10 bin weights and one rotation: ≈ 5 operations per
-  sample. Subtracting the bin mean removes the luma (DC) leakage exactly. The
-  lag-`step` boxcar loss at the subcarrier (sinc, 0.70 for PAL step 4) is
-  compensated.
+* Mixing: one pass over the phase steps of a sum (burst or segment) with an
+  oscillator table relative to its first sample (cos, sin in Q14, filled per
+  standard and step: 2 multiplies per sample, ~17 cycles per sample on the C5
+  at step 2, 15 instructions), then one rotation by the run oscillator at that
+  sample. Subtracting the mean phase step times the table mean removes the luma
+  (DC) leakage exactly. The lag-`step` boxcar loss at the subcarrier (sinc, 0.70
+  for PAL step 4) is compensated. (Before: the phase steps summed into 9 (11)
+  bins by sample index (9 bytes = 0.9976 PAL subcarrier cycles, NTSC 11 bytes
+  = 0.984) over runs of groups with ≤ 30° residual slip, each run combined with
+  fixed bin weights and rotated: NTSC step 2 ran 2 groups, ~400 cycles of
+  overhead per run, 28 400 cycles for the 16 segments of a line against 18 700
+  now; simulated NTSC bars: same gain, hue and SNR. One run per segment would
+  be ~20 % cheaper but costs 0.2–0.4 dB and flips the hue at step 1.)
 * Reference: the bursts of the colour line and of the line before it (only these
   two are computed); their sum is the mean burst axis (PAL: the bisector of the
   ±45° swing; NTSC: the burst), the PAL V switch of the line is the side of its
@@ -656,9 +664,12 @@ do not fit through USB full speed.
 * Line selection: colour on every n-th line counted over all lines; n is never
   a multiple of 3, 5 or 7, so it is coprime to 625/525 and the coloured lines
   move by one line per frame — every line gets colour within n frames.
-  `every 0` = automatic: a governor keeps the CPU load per 8 KB block between
-  4.5 and 4.9 cycles/byte (overruns start at ≈5.3 including interrupts) and
-  backs off when the PARLIO ring backs up or colour records are dropped.
+  `every 0` = automatic: colour gets only the CPU the luma leaves. Fewer
+  colour lines after 4 blocks in which the CPU governor shed luma lines, at
+  once when the PARLIO ring backs up (> 5 blocks) or colour records are
+  dropped; more after 16 blocks without luma shedding and a ring backlog below
+  1.25 blocks. (Following the backlog alone, the luma governor shed first:
+  live at px 128, 75 % of the luma lines for colour on every 13th line.)
 * USB: colour gets its own 1/8 of the `kBps` budget, luma the rest.
 
 **Protocol.**

@@ -777,6 +777,16 @@ static int vfm_hdr(char *h, bool z, uint32_t seq, int64_t t_us, unsigned nl, uns
     *o++ = '\n'; *o = 0;
     return (int)(o - h);
 }
+/* VFC header by hand (snprintf with a 64-bit field: ~12000 cycles, every frame with colour records) */
+static int vfc_hdr(char *h, uint32_t seq, int64_t t_us, unsigned n, unsigned f4, unsigned every, uint32_t crc, unsigned step) {
+    char *o = h;
+    *o++ = 'V'; *o++ = 'F'; *o++ = 'C'; *o++ = ' ';
+    o = vfm_pu(o, seq); *o++ = ' '; o = vfm_pi64(o, t_us); *o++ = ' '; o = vfm_pu(o, n); *o++ = ' '; o = vfm_pu(o, f4); *o++ = ' ';
+    o = vfm_pu(o, every); *o++ = ' ';
+    for (int k = 7; k >= 0; k--) { const unsigned d = (crc >> (4 * k)) & 15u; *o++ = (char)(d < 10 ? '0' + d : 'a' + d - 10); }
+    *o++ = ' '; o = vfm_pu(o, step); *o++ = '\n'; *o = 0;
+    return (int)(o - h);
+}
 /* The USB link drains less than the nominal rate (full speed: ~765 kB/s measured with VFM frames): a full output ring
  * loses whole frames (~22 lines in a row).  After each frame the effective rate (bucket refill and VFMZ target) is a
  * function of the ring fill, smoothed by 1/4: the base rate up to 1/4 full, falling linearly to half of it at 3/4.
@@ -800,7 +810,7 @@ static bool vfm_run_p8(vf_t *s) {
         if (!vc_init(vc)) { reply("ERR vfm_args\n"); return false; }
     }
     const unsigned rec = VF_REC + s->px, maxl = PFR * 6, crec = vc ? VC_REC + 2 * vc->nseg : 0;
-    uint8_t *tab = dm_fast_alloc(256), *out = dm_fast_alloc(maxl * rec), *cout = vc ? dm_fast_alloc(maxl * crec) : NULL;
+    uint8_t *tab = dm_fast_alloc(256), *out = dm_fast_alloc(maxl * rec), *cout = vc ? dm_fast_alloc(maxl * crec + 4 * VC_WT) : NULL;   /* + the colour oscillator table */
     int16_t *bins = dm_fast_alloc((VFP_KEEP + PE_BLK / 8 + 4) * sizeof(int16_t));
     vf_run_t *runs = heap_caps_malloc(384 * sizeof(vf_run_t), MALLOC_CAP_8BIT);
     uint8_t *zscr = vfz_mode ? heap_caps_malloc(VFZ_TAB * 4 + 4 * s->px + 8 + 260, MALLOC_CAP_8BIT) : NULL;   /* VFMZ table + encoder scratch */
@@ -812,9 +822,10 @@ static bool vfm_run_p8(vf_t *s) {
     }
     memcpy(tab, vf_ptab, 256);
     s->tab = tab; s->bins = bins; s->runs = runs; s->maxruns = 384; s->spfx = spfx; s->spfxn = spfx ? VF_SPFX : 0;
+    if (vc) vc->wt = (int16_t *)(cout + maxl * crec);
     s->z = vfz_mode; s->zbuf = zscr ? zscr + VFZ_TAB * 4 + 4 * s->px + 8 : NULL;   /* (px + 1 bytes: the encoder reads x[px]) */ s->ztab = (int32_t *)zscr; memset(s->ztag, 0xff, sizeof(s->ztag)); s->zq = 0; s->zscr = zscr ? zscr + VFZ_TAB * 4 : NULL; s->zrec = NULL; s->zg = 4 << 8; s->zest = (int32_t)(VFZ_REC + s->px / 2);
     if (vc) { vc->out = cout; vc->max = maxl; vc->n = 0; s->vc = vc; }
-    uint32_t c_drop_seen = 0; unsigned quiet = 0; int32_t w_ema = 0;
+    uint32_t c_drop_seen = 0; unsigned quiet = 0, c_fmin = 256; int32_t w_ema = 0;
     static pe_t e;
     char h[160];
     s->bsd = NULL;
@@ -901,7 +912,7 @@ static bool vfm_run_p8(vf_t *s) {
                 unsigned cb = vc->n * crec;
                 uint32_t crc = crcf(0, cout, cb);
                 /* same layout as VFL where it matters: payload = n * (8 + f[4]) bytes, CRC in field 6, one seq for both */
-                int hl = snprintf(h, sizeof(h), "VFC %" PRIu32 " %" PRId64 " %u %u %u %08" PRIx32 " %u\n", seq, ft_us, vc->n, crec - 8, vc->every, crc, vc->step);
+                const int hl = vfc_hdr(h, seq, ft_us, vc->n, crec - 8, vc->every, crc, vc->step);
                 if (!ring_frame(h, hl, cout, cb)) overruns++;
                 seq++; vc->n = 0;
             }
@@ -909,17 +920,22 @@ static bool vfm_run_p8(vf_t *s) {
         }
         uint32_t wc = esp_cpu_get_cycle_count() - c1;
         vfm_tadd(1, esp_cpu_get_cycle_count() - c_fr);
-        if (cauto) {   /* colour line governor on the ring backlog after this block (the CPU keeps up <=> backlog ~0-1 block;
-                        * interrupts add spikes; measured after the block, so ~1 block is normal): EMA (1/16) above 3 blocks, a backlog above 5 blocks or dropped colour records ->
-                        * fewer colour lines; EMA below 1.5 blocks over 16 blocks -> more */
+        if (cauto) {   /* colour line governor: colour gets only the CPU the luma leaves.  Fewer colour lines after 4 blocks
+                        * in which the CPU governor shed luma lines (sfrac < 256), at once on a backlog above 5 blocks or
+                        * dropped colour records; more after 16 blocks without luma shedding and a backlog EMA (1/16)
+                        * below 1.25 blocks (the luma governor sheds above 2).  (It followed the backlog alone, up to 3
+                        * blocks: the luma governor shed first, live at px 128 75 % of the luma lines for colour on every
+                        * 13th line.) */
             uint32_t lag = pc_rx.prod - e.cons, dr = vc->drop_rate + vc->drop_full;
             w_ema += ((int32_t)lag - w_ema) / 16;
-            if (lag > 5 * PE_BLK || dr != c_drop_seen || (++quiet >= 16 && w_ema > (int32_t)(PE_BLK * 3))) {
+            if (s->sfrac < c_fmin) c_fmin = s->sfrac;
+            quiet++;
+            if (lag > 5 * PE_BLK || dr != c_drop_seen || (c_fmin < 256 && quiet >= 4)) {
                 if (vc->every < VC_EVERY_MAX) vc->every = vc_next_every(vc->every, 1);
-                quiet = 0;
+                quiet = 0; c_fmin = 256;
             } else if (quiet >= 16) {
-                if (w_ema < (int32_t)(PE_BLK * 3 / 2) && vc->every > VC_EVERY_MIN) vc->every = vc_next_every(vc->every, -1);
-                quiet = 0;
+                if (w_ema < (int32_t)(PE_BLK * 5 / 4) && vc->every > VC_EVERY_MIN) vc->every = vc_next_every(vc->every, -1);
+                quiet = 0; c_fmin = 256;
             }
             c_drop_seen = dr;
         }
@@ -939,7 +955,7 @@ static bool vfm_run_p8(vf_t *s) {
 #endif
     ring_close();
     vf_last = *s; vf_have = true;
-    if (vc) { vc_last = *vc; vc_last.out = NULL; vc_have = true; vf_last.vc = &vc_last; s->vc = NULL; }
+    if (vc) { vc_last = *vc; vc_last.out = NULL; vc_last.wt = NULL; vc_have = true; vf_last.vc = &vc_last; s->vc = NULL; }
     snprintf(h, sizeof(h), "END VFM %" PRIu32 " %" PRIu32 " %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %s\n", seq, e.blocks, e.lost, overruns,
              s->lines, s->l_out, s->l_drop_rate, why);
     burst_serial_drain_stop();
@@ -959,7 +975,7 @@ static void vc_data(const char *args) {
     vs.fin = 20000000; vs.src = 1; vs.rate_Bps = 0;
     if (!vf_init(&vs) || !vc_init(&vc_cfg)) { reply("ERR vcdata_args\n"); return; }
     const unsigned n = 7 * PE_BLK, maxl = 30, rec = VF_REC + vs.px, crec = VC_REC + 2 * vc_cfg.nseg;   /* one block of 57344 bytes (acquisition needs > 1 line) */
-    uint8_t *tab = dm_fast_alloc(256), *out = dm_fast_alloc(maxl * rec), *cout = dm_fast_alloc(maxl * crec);
+    uint8_t *tab = dm_fast_alloc(256), *out = dm_fast_alloc(maxl * rec), *cout = dm_fast_alloc(maxl * crec + 4 * VC_WT);
     int16_t *bins = dm_fast_alloc((VFP_KEEP + n / 8 + 4) * sizeof(int16_t));
     vf_run_t *runs = heap_caps_malloc(384 * sizeof(vf_run_t), MALLOC_CAP_8BIT);
     uint8_t *buf = pc_use_bank1() ? PC_BANK1 : NULL;
@@ -967,7 +983,7 @@ static void vc_data(const char *args) {
     memcpy(tab, vf_ptab, 256);
     vs.tab = tab; vs.bins = bins; vs.runs = runs; vs.maxruns = 384;
     vs.spfx = heap_caps_malloc(VF_SPFX * 4, MALLOC_CAP_8BIT); vs.spfxn = vs.spfx ? VF_SPFX : 0;
-    vc_cfg.out = cout; vc_cfg.max = maxl; vc_cfg.n = 0; vc_cfg.rate = 0; vs.vc = &vc_cfg;
+    vc_cfg.out = cout; vc_cfg.max = maxl; vc_cfg.n = 0; vc_cfg.rate = 0; vc_cfg.wt = (int16_t *)(cout + maxl * crec); vs.vc = &vc_cfg;
     if (pc_dccal) dc_calibrate();
     int64_t t0 = 0;
     esp_err_t err = pc_snap(buf, n, pc_map, 0, &t0);
@@ -979,7 +995,7 @@ static void vc_data(const char *args) {
     snprintf(h, sizeof(h), "VCX %u %u %08" PRIx32 " %u %u %08" PRIx32 " %u %u\n", nl, vs.px, esp_rom_crc32_le(0, out, nl * rec), vc_cfg.n, vc_cfg.nseg,
              esp_rom_crc32_le(0, cout, vc_cfg.n * crec), vc_cfg.every, vc_cfg.step);
     if (ok) (void)(send_bytes(h, strlen(h)) && send_bytes(out, nl * rec) && send_bytes(cout, vc_cfg.n * crec));
-    vf_last = vs; vf_have = true; vc_last = vc_cfg; vc_last.out = NULL; vc_have = true; vf_last.vc = &vc_last;
+    vf_last = vs; vf_have = true; vc_last = vc_cfg; vc_last.out = NULL; vc_last.wt = NULL; vc_have = true; vf_last.vc = &vc_last;
     free(tab); free(out); free(cout); free(bins); free(runs); free(vs.spfx); vs.spfx = NULL;
 }
 

@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
         if (!bsm && !zm && argc > 16 && atoi(argv[13]) > 0) {
             memset(&vc, 0, sizeof(vc)); vc.nseg = atoi(argv[13]); vc.every = atoi(argv[14]); vc.step = atoi(argv[15]);
             if (!vc_init(&vc)) { fprintf(stderr, "bad colour config\n"); return 2; }
-            crec = VC_REC + 2 * vc.nseg; vc.max = maxl; vc.out = malloc(maxl * crec); s.vc = &vc;
+            crec = VC_REC + 2 * vc.nseg; vc.max = maxl; vc.out = malloc(maxl * crec); vc.wt = malloc(4 * VC_WT); s.vc = &vc;
             fc = fopen(argv[16], "wb");
         }
         uint32_t blk = 0; size_t pos = 0; unsigned g = 0;
@@ -118,8 +118,8 @@ int main(int argc, char **argv) {
         if (zm) printf("VFZ records %u bad %u bytes_per_line %.2f q_mean %.2f retry %u psnr_db %.2f\n", z_rec, z_bad, s.z_lines ? (double)s.z_bytes / s.z_lines : 0.0,
                        s.z_lines ? (double)s.z_qsum / s.z_lines : 0.0, s.z_retry, z_n && z_se ? 10.0 * log10(65025.0 * (double)z_n / (double)z_se) : 99.0);
         if (fc) {
-            printf("VFC lines %u ref2 %u weak %u drop_rate %u drop_full %u drop_cut %u pre %u P %u G %u segb %u sgr %u cyc %llu\n", vc.lines, vc.ref2, vc.weak,
-                   vc.drop_rate, vc.drop_full, vc.drop_cut, vc.pre, vc.P, vc.G, vc.segb, vc.sgr, (unsigned long long)s.cyc_color);
+            printf("VFC lines %u ref2 %u weak %u drop_rate %u drop_full %u drop_cut %u pre %u P %u segb %u sgr %u cyc %llu\n", vc.lines, vc.ref2, vc.weak,
+                   vc.drop_rate, vc.drop_full, vc.drop_cut, vc.pre, vc.P, vc.segb, vc.sgr, (unsigned long long)s.cyc_color);
             fclose(fc);
         }
     } else if (!strncmp(mode, "vfm", 3)) {
