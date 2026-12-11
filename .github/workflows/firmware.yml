@@ -68,6 +68,25 @@ jobs:
         run: |
           source .esp-idf/export.sh
           python tools/build_firmware.py --profile "$PROFILE" --version "$FIRMWARE_VERSION" --output artifacts
+      # pitscope-c5 release (tag vX): the tag must be the version FWOPT? answers; tools/espsoup_release.py makes the
+      # flat release folder (images, manifest.json, flash_args, SHA256SUMS, README with the source commit)
+      - name: Release files
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.id == 'esp32c5'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          IDF_REF: ${{ matrix.idf_ref }}
+        run: |
+          version=$(sed -n 's/^#define FWOPT_VERSION "\(.*\)"$/\1/p' main/families/c5_c6_c61/c5_opt_caps.h)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match FWOPT_VERSION $version" >&2; exit 1; }
+          python3 tools/espsoup_release.py --build-dir build-esp32c5 --version "$version" --idf "$IDF_REF" --output release
+      - name: Upload release files
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.id == 'esp32c5'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
@@ -85,3 +104,23 @@ jobs:
             build-${{ matrix.id }}/sdkconfig
           retention-days: 7
 
+  # The GitHub release of a tag vX, with the release folder's files
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release && sha256sum -c SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "pitscope-c5 firmware $TAG (ESP32-C5)" \
+            --notes-file README.md *
