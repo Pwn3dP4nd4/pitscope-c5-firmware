@@ -342,6 +342,12 @@ Line record (little endian): `u16 line` (0 = no vertical sync yet), `u8 flags`
 frequency. Practical notes: tune the LO about 2 MHz below the video carrier
 (a carrier exactly at DC is suppressed), use a fixed gain (`GAIN MANUAL`).
 
+**pitscope-c5, measured live** (ESP32-C5, R1 NTSC transmitter, colour on, `VFM 2 2 <px> 0 0 1 900 16 0 2`,
+20 s, FPV-PitScope `c5_live`): VFL at 96 px 7,171 lines/s (823 kB/s, ESPsoup 0.7.1); `VFMZ 1` with the CPU
+discriminator (`VFMSRC 1`) 6,992-7,187 lines/s at q 1 and ~600 kB/s (the CPU governor sheds lines, the USB has
+room); `VFMZ 1` with `VFMSRC 2` 13,760-13,913 lines/s at q 6-7 and 730-790 kB/s, 99 % of consecutive lines
+arrive. At 40 px: 13,837 (`VFMSRC 1`) and 13,437 (`VFMSRC 2`) lines/s, q 1. No bad frames in any run.
+
 **Compressed line records** [VFMZ] (`VFMZ 1`, `VFMZ 0` = default, `VFMZ?`
 mode and last run: lines, bytes per record, mean q, retries; PARLIO source):
 
