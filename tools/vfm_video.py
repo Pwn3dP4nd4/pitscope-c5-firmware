@@ -4,7 +4,7 @@
 """Short colour video of a live analog FPV transmitter (ESP32-C5, VFM with VFMZ luma and VFMCOLOR colour).
 
   record:  python tools/vfm_video.py record /dev/ttyACM0 <carrier_MHz> <out_prefix> [--seconds 8] [--px 128] [--kbps 850]
-                                     [--nseg 16] [--gain auto|N] [--src 2]
+                                     [--nseg 16] [--every 0] [--step 2] [--gain auto|N] [--src 2]
            stores the raw device stream (<out>.bin) and the device statistics (<out>.log), then renders as below
   render:  python tools/vfm_video.py render <out>.bin <out_prefix> [--fps 29.97] [--width 640] [--acc]
 
@@ -38,7 +38,7 @@ def record(a):
     say(f"LO {lo} MHz gain {gain} window lsb {lsb} (peak {m.group(2) if m else '?'})")
     d.ask(f"PLSB {lsb}")
     d.ask(f"VFMSRC {a.src}"); d.ask("VBSK 0"); d.ask("VFMZ 1")
-    cmd = f"VFM 2 2 {a.px} 0 0 1 {a.kbps}" + (f" {a.nseg} 0 1" if a.nseg else "")   # --nseg 0: luma only
+    cmd = f"VFM 2 2 {a.px} 0 0 1 {a.kbps}" + (f" {a.nseg} {a.every} {a.step}" if a.nseg else "")   # --nseg 0: luma only
     say("> " + cmd)
     buf = d.raw(cmd, a.seconds)
     open(a.out + ".bin", "wb").write(buf)
@@ -129,7 +129,9 @@ def main():
     sp = ap.add_subparsers(dest="mode", required=True)
     r = sp.add_parser("record"); r.add_argument("port"); r.add_argument("carrier", type=float); r.add_argument("out")
     r.add_argument("--seconds", type=float, default=8); r.add_argument("--px", type=int, default=128); r.add_argument("--kbps", type=int, default=850)
-    r.add_argument("--nseg", type=int, default=16); r.add_argument("--gain", default="auto"); r.add_argument("--src", type=int, default=2)
+    r.add_argument("--nseg", type=int, default=16); r.add_argument("--gain", default="auto")
+    r.add_argument("--every", type=int, default=0, help="colour on every n-th line (0: automatic)")
+    r.add_argument("--step", type=int, default=2, help="colour from the phase of every step-th byte (1, 2, 4)"); r.add_argument("--src", type=int, default=2)
     s = sp.add_parser("render"); s.add_argument("bin"); s.add_argument("out")
     for x in (r, s):
         x.add_argument("--fps", type=float, default=30000 / 1001); x.add_argument("--width", type=int, default=640)

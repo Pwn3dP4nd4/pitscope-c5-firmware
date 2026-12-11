@@ -38,11 +38,15 @@ _CODES = np.zeros((NL + 1, 2), np.int8)       # half-line pulse pattern: 0 none,
 for _l in range(1, NL + 1):
     for _h in range(2): _CODES[_l, _h] = '-SEB'.index(_halves(_l)[_h])
 _BARS = np.array([1.0, 0.886, 0.701, 0.587, 0.413, 0.299, 0.114, 0.0]) * 0.7
+_RGB = np.array([(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)], float)
+_BU = 0.493 * (_RGB[:, 2] - _BARS / 0.7) * 0.7; _BV = 0.877 * (_RGB[:, 0] - _BARS / 0.7) * 0.7
+FSC = 3579545.45
+CHROMA = 0.0                                    # --chroma: bar saturation (1 = 100 % bars), burst 0.143 V
 
 
 def composite(t):
     """NTSC composite (V, blank 0, sync -0.3, white 0.7), interlaced, bars + ramp + a moving diagonal; t in s"""
-    t = np.mod(t, NL * T)
+    ta = t; t = np.mod(t, NL * T)
     idx = np.floor(t / T).astype(np.int64); L = idx + 1; tl = t - idx * T; half = T / 2
     h = (tl >= half).astype(np.int64); th = tl - h * half
     cc = _CODES[L, h]; out = np.zeros_like(t)
@@ -55,9 +59,16 @@ def composite(t):
     row = np.where(f1, L - 22, L - 285); rows = 240
     pic = S & (f1 | f2) & (tl >= act0) & (tl < act0 + actL)
     u = (tl[pic] - act0) / actL; r = row[pic]
-    v = np.where(r < rows * 2 / 3, _BARS[np.minimum(7, (u * 8).astype(int))], 0.7 * u)
+    bk = np.minimum(7, (u * 8).astype(int)); bar = r < rows * 2 / 3
+    v = np.where(bar, _BARS[bk], 0.7 * u)
+    if CHROMA:   # U sin + V cos of a phase-continuous subcarrier; the burst on -U (180 deg)
+        w = 2 * np.pi * FSC * ta[pic]
+        v = v + np.where(bar, CHROMA * (_BU[bk] * np.sin(w) + _BV[bk] * np.cos(w)), 0.0)
     v = np.where(np.abs(u - (r % rows) / rows) < 0.012, np.where(v > 0.35, 0.0, 0.7), v)
     out[pic] = v
+    if CHROMA:
+        bu = S & (L > 9) & (L != 263) & (L < 525) & (tl >= 5.3e-6) & (tl < 7.8e-6)
+        out[bu] += -0.143 * np.sin(2 * np.pi * FSC * ta[bu])
     return out
 
 
@@ -95,6 +106,7 @@ class Window:
 
 
 def gen(a):
+    global CHROMA; CHROMA = a.chroma
     sigma = a.sigma; dci, dcq = (float(x) for x in a.dc.split(','))
     win = Window(a.lsb) if a.adapt else None
     _, total = profile(a.profile, np.array([0.0]))
@@ -145,6 +157,7 @@ def main():
     g = sp.add_parser("gen"); g.add_argument("out"); g.add_argument("profile")
     g.add_argument("--sigma", type=float, default=2.0); g.add_argument("--lsb", type=int, default=4)
     g.add_argument("--adapt", action="store_true"); g.add_argument("--dc", default="0,0"); g.add_argument("--seed", type=int, default=7)
+    g.add_argument("--chroma", type=float, default=0.0, help="NTSC colour: bar saturation (1 = 100 %%) and a burst")
     s = sp.add_parser("score"); s.add_argument("records"); s.add_argument("px", type=int); s.add_argument("seconds", type=float)
     s.add_argument("--fields", action="store_true")
     a = ap.parse_args()
