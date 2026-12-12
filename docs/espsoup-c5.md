@@ -417,9 +417,14 @@ before the adaptation.
 
 CPU governor (PARLIO source, every VFM run): a fraction of the lines is sliced,
 the rest is dropped evenly spread (`drop_cpu` in `DSTAT`). After each block the
-fraction falls by 8/256 when the mean ring backlog (EMA over ~8 blocks) is above
-2 blocks and rises by 4/256 below 1.5; a backlog above 4 blocks takes 64/256 at
-once. An overloaded CPU loses whole lines (the viewer keeps the previous
+fraction falls by 4/256 when the mean ring backlog (EMA over ~8 blocks) is above
+2 blocks and rises by 16/256 below 1.5; a backlog above 4 blocks takes 64/256 at
+once. (pitscope-c5 0.7.1-pitscope.2; before: -8 / +4. The work comes in bursts,
+and the old steps shed after each burst and came back slowly: live at px 128,
+NTSC, colour, 30 s, 9,200 lines/s with 37 % shed and the loop busy 4.4 of 6
+cycles per byte; now 11,400 lines/s, 21 % shed, 4.9 cycles per byte, no lost
+input or relock; q 3.5 -> 6.5, as more lines share the USB budget. px 96 is
+unchanged at 14,400 lines/s. Higher thresholds lost input.) An overloaded CPU loses whole lines (the viewer keeps the previous
 field's) instead of input samples, which cost the sync. `VBSTAT?` (probe build)
 adds `VFMLAG half_blocks …`: the backlog after each block of the last run in
 half-block bins, and the lowest fraction, and `VFMCYC block|frame|outside …`:
