@@ -890,16 +890,20 @@ static bool vfm_run_p8(vf_t *s) {
         pe_done(&e);
         pc_win_step(&e, x);
         {   /* CPU governor on the ring backlog after the block (the ring laps at ~5 blocks): the fraction of lines sliced
-             * (sfrac/256, drops spread evenly) follows the backlog's EMA (1/8 per block, 1/256-block units): -8 above
-             * 2 blocks, +4 below 1.5; a backlog above 4 blocks takes 64 at once.  Lines are dropped rather than input
-             * samples (which cost the sync). */
+             * (sfrac/256, drops spread evenly) follows the backlog's EMA (1/8 per block, 1/256-block units): -4 above
+             * 2 blocks, +16 below 1.5; a backlog above 4 blocks takes 64 at once.  Lines are dropped rather than input
+             * samples (which cost the sync).  The work comes in bursts (px 128: ~11 % of the blocks over their budget),
+             * and with -8 / +4 the governor shed after each burst and came back slowly: measured live (NTSC, colour,
+             * VFMSRC 2, 30 s), px 128: -8 / +4 9 200 lines/s, 37 % shed, the loop busy 4.4 of 6 cycles per byte;
+             * -4 / +16 11 400 lines/s, 21 % shed, 4.9 cycles per byte, no lost input or relock (q 3.5 -> 6.5: the
+             * USB budget is shared by more lines); px 96 unchanged (14 400).  Higher thresholds lost input. */
             const uint32_t lag = pc_rx.prod - e.cons; int f = s->sfrac;
             const int32_t l256 = (int32_t)(((uint64_t)lag * 256) / PE_BLK);
             lag_ema += (l256 - lag_ema) / 8;
             vfm_lagh[l256 >= 7 * 128 ? 7 : l256 / 128]++;
             if (l256 > 8 * 128) f -= 64;
-            else if (lag_ema > 4 * 128) f -= 8;
-            else if (lag_ema < 3 * 128) f += 4;
+            else if (lag_ema > 4 * 128) f -= 4;
+            else if (lag_ema < 3 * 128) f += 16;
             s->sfrac = (uint16_t)(f < 0 ? 0 : f > 256 ? 256 : f);
             if (s->sfrac < vfm_fmin) vfm_fmin = s->sfrac;
         }
